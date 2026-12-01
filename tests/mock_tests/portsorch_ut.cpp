@@ -4929,6 +4929,148 @@ namespace portsorch_test
         entries.clear();
     }
 
+    // SAI debug counter API that records the calls DebugCounterOrch makes. syncd
+    // rejects GETs on objects created in INIT_VIEW, so during a warm restore the
+    // index GET must wait for onWarmBootEnd().
+    namespace dropcounter_warm_ut
+    {
+        sai_debug_counter_api_t ut_sai_debug_counter_api;
+        sai_debug_counter_api_t *old_sai_debug_counter_api;
+        uint32_t create_count;
+        uint32_t remove_count;
+        uint32_t get_count;
+        uint32_t set_count;
+        const sai_object_id_t counter_oid = 0x55000000000b82;
+
+        sai_status_t create_debug_counter(sai_object_id_t *id, sai_object_id_t, uint32_t, const sai_attribute_t *)
+        {
+            create_count++;
+            *id = counter_oid;
+            return SAI_STATUS_SUCCESS;
+        }
+
+        sai_status_t remove_debug_counter(sai_object_id_t)
+        {
+            remove_count++;
+            return SAI_STATUS_SUCCESS;
+        }
+
+        sai_status_t set_debug_counter_attribute(sai_object_id_t, const sai_attribute_t *)
+        {
+            set_count++;
+            return SAI_STATUS_SUCCESS;
+        }
+
+        sai_status_t get_debug_counter_attribute(sai_object_id_t, uint32_t attr_count, sai_attribute_t *attr_list)
+        {
+            get_count++;
+            for (uint32_t i = 0; i < attr_count; i++)
+            {
+                if (attr_list[i].id == SAI_DEBUG_COUNTER_ATTR_INDEX)
+                {
+                    attr_list[i].value.u32 = 3;
+                }
+            }
+            return SAI_STATUS_SUCCESS;
+        }
+
+        void hook()
+        {
+            create_count = remove_count = get_count = set_count = 0;
+            // ut_helper::initSaiApi() does not query SAI_API_DEBUG_COUNTER, so the
+            // original pointer can be null: build the fake table from scratch
+            old_sai_debug_counter_api = sai_debug_counter_api;
+            ut_sai_debug_counter_api = {};
+            ut_sai_debug_counter_api.create_debug_counter = create_debug_counter;
+            ut_sai_debug_counter_api.remove_debug_counter = remove_debug_counter;
+            ut_sai_debug_counter_api.set_debug_counter_attribute = set_debug_counter_attribute;
+            ut_sai_debug_counter_api.get_debug_counter_attribute = get_debug_counter_attribute;
+            sai_debug_counter_api = &ut_sai_debug_counter_api;
+        }
+
+        void unhook()
+        {
+            sai_debug_counter_api = old_sai_debug_counter_api;
+        }
+
+        // Unhooks on any exit from the test. Counters still held by the orch are
+        // removed first, while the fake remove_debug_counter is installed.
+        struct HookGuard
+        {
+            HookGuard() { hook(); }
+            ~HookGuard()
+            {
+                gDebugCounterOrch->debug_counters.clear();
+                unhook();
+            }
+        };
+    }
+
+    TEST_F(PortsOrchTest, DropCounter_WarmRestoreDefersStatSetupUntilWarmBootEnd)
+    {
+        namespace ut = dropcounter_warm_ut;
+        const string counterName = "WARM_RESTART_TEST";
+
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+        // The virtual switch does not report drop counter capabilities
+        gDebugCounterOrch->supported_counter_types.insert(PORT_INGRESS_DROPS);
+        gDebugCounterOrch->supported_ingress_drop_reasons.insert(INGRESS_VLAN_FILTER);
+        gDebugCounterOrch->supported_ingress_drop_reasons.insert(TTL);
+
+        DBConnector countersDb("COUNTERS_DB", 0);
+        Table portStatMap(&countersDb, COUNTERS_DEBUG_NAME_PORT_STAT_MAP);
+        string stat;
+
+        ut::HookGuard hookGuard;
+
+        // The counter and its drop reasons are replayed from CONFIG_DB during the warm restore
+        gDebugCounterOrch->m_isWarmRestoreStage = true;
+        auto counterConsumer = dynamic_cast<Consumer *>(gDebugCounterOrch->getExecutor(CFG_DEBUG_COUNTER_TABLE_NAME));
+        auto reasonConsumer = dynamic_cast<Consumer *>(gDebugCounterOrch->getExecutor(CFG_DEBUG_COUNTER_DROP_REASON_TABLE_NAME));
+        counterConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({
+            { counterName, SET_COMMAND, { { "type", PORT_INGRESS_DROPS } } }
+        }));
+        reasonConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({
+            { counterName + "|" + INGRESS_VLAN_FILTER, SET_COMMAND, {} },
+            { counterName + "|" + TTL, SET_COMMAND, {} }
+        }));
+        static_cast<Orch *>(gDebugCounterOrch)->doTask();
+
+        // The counter is created and kept, but its index GET and stat setup wait
+        ASSERT_EQ(ut::create_count, 1u);
+        ASSERT_EQ(ut::remove_count, 0u);
+        ASSERT_EQ(ut::get_count, 0u);
+        ASSERT_EQ(gDebugCounterOrch->debug_counters.count(counterName), 1u);
+        ASSERT_FALSE(portStatMap.hget("", counterName, stat));
+
+        gDebugCounterOrch->onWarmBootEnd();
+
+        ASSERT_FALSE(gDebugCounterOrch->m_isWarmRestoreStage);
+        ASSERT_EQ(ut::get_count, 1u);
+        ASSERT_EQ(ut::remove_count, 0u);
+        ASSERT_TRUE(portStatMap.hget("", counterName, stat));
+        ASSERT_EQ(stat, sai_serialize_port_stat(static_cast<sai_port_stat_t>(SAI_PORT_STAT_IN_DROP_REASON_RANGE_BASE + 3)));
+
+        // After the warm restore a delete removes the stat and the SAI object
+        counterConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { counterName, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gDebugCounterOrch)->doTask();
+        ASSERT_EQ(ut::remove_count, 1u);
+        ASSERT_EQ(gDebugCounterOrch->debug_counters.count(counterName), 0u);
+        ASSERT_FALSE(portStatMap.hget("", counterName, stat));
+    }
+
     TEST_F(PortsOrchTest, PfcZeroBufferHandler)
     {
         Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);

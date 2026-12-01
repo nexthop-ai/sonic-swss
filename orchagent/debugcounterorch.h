@@ -34,6 +34,8 @@ public:
 
     void update(SubjectType, void *cntx);
 
+    void onWarmBootEnd() override;
+
     bool getDebugMonitorStatus();
 private:
     // Debug Capability Reporting Functions
@@ -71,6 +73,10 @@ private:
             const std::string& counter_name,
             const std::string& counter_type,
             const std::unordered_set<std::string>& drop_reasons) noexcept(false);
+    void installDebugCounterStat(
+            const std::string& counter_name,
+            const std::string& counter_type,
+            const std::string& counter_stat);
 
     // Debug Counter Configuration Helper Functions
     void parseDropReasonUpdate(
@@ -113,6 +119,10 @@ private:
     // cannot add drop reasons to a counter that doesn't exist yet,
     // we keep track of the reasons in this table.
     std::unordered_map<std::string, std::unordered_set<std::string>> free_drop_reasons;
+
+    // syncd rejects GETs on objects created before APPLY_VIEW, so during a warm
+    // restore the counter index lookup and flex counter setup wait for onWarmBootEnd.
+    bool m_isWarmRestoreStage = false;
 };
 
 #endif

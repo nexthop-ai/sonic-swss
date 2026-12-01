@@ -6,6 +6,7 @@
 #include "drop_counter.h"
 #include <memory>
 #include "observer.h"
+#include "warm_restart.h"
 
 using std::string;
 using std::unordered_map;
@@ -34,6 +35,7 @@ DebugCounterOrch::DebugCounterOrch(DBConnector *db, const vector<string>& table_
         m_counterNameToSwitchStatMap(new Table(m_countersDb.get(), COUNTERS_DEBUG_NAME_SWITCH_STAT_MAP))
 {
     SWSS_LOG_ENTER();
+    m_isWarmRestoreStage = WarmStart::isWarmStart();
     publishDropCounterCapabilities();
 
     gPortsOrch->attach(this);
@@ -68,18 +70,24 @@ void DebugCounterOrch::update(SubjectType type, void *cntx)
 {
     SWSS_LOG_ENTER();
 
-    if (type == SUBJECT_TYPE_PORT_CHANGE) 
+    if (type == SUBJECT_TYPE_PORT_CHANGE)
     {
-        if (!cntx) 
+        if (!cntx)
         {
             SWSS_LOG_ERROR("cntx is NULL");
+            return;
+        }
+
+        // onWarmBootEnd installs the flex counters on all ports
+        if (m_isWarmRestoreStage)
+        {
             return;
         }
 
         PortUpdate *update = static_cast<PortUpdate *>(cntx);
         Port &port = update->port;
 
-        if (update->add) 
+        if (update->add)
         {
             for (const auto& debug_counter: debug_counters)
             {
@@ -92,8 +100,8 @@ void DebugCounterOrch::update(SubjectType type, void *cntx)
                     installDebugFlexCounters(counter_type, counter_stat, port.m_port_id);
                 }
             }
-        } 
-        else 
+        }
+        else
         {
             for (const auto& debug_counter: debug_counters)
             {
@@ -664,9 +672,13 @@ void DebugCounterOrch::uninstallDebugFlexCounters(const string& counter_type,
     SWSS_LOG_ENTER();
     CounterType flex_counter_type = getFlexCounterType(counter_type);
 
-    // Remove the counter_stat from being tracked in debug drop monitor
+    // Remove the counter_stat from being tracked in debug drop monitor. It is
+    // missing when the stat setup after a warm restore failed.
     auto counter_stat_iter = portDebugMonitorStatIds.find(counter_stat);
-    portDebugMonitorStatIds.erase(counter_stat_iter);
+    if (counter_stat_iter != portDebugMonitorStatIds.end())
+    {
+        portDebugMonitorStatIds.erase(counter_stat_iter);
+    }
     string monitored_debug_counter_stat = counterIdsToStr(portDebugMonitorStatIds);
     SWSS_LOG_DEBUG("Removed %s from: %s", counter_stat.c_str(), monitored_debug_counter_stat.c_str());
 
@@ -765,8 +777,21 @@ std::string DebugCounterOrch::getDebugCounterType(const vector<FieldValueTuple>&
 void DebugCounterOrch::createDropCounter(const string& counter_name, const string& counter_type, const unordered_set<string>& drop_reasons)
 {
     auto counter = std::unique_ptr<DropCounter>(new DropCounter(counter_name, counter_type, drop_reasons));
+
+    if (m_isWarmRestoreStage)
+    {
+        debug_counters.emplace(counter_name, std::move(counter));
+        SWSS_LOG_NOTICE("Deferring stat setup for drop counter %s until the warm restore ends", counter_name.c_str());
+        return;
+    }
+
     std::string counter_stat = counter->getDebugCounterSAIStat();
     debug_counters.emplace(counter_name, std::move(counter));
+    installDebugCounterStat(counter_name, counter_type, counter_stat);
+}
+
+void DebugCounterOrch::installDebugCounterStat(const string& counter_name, const string& counter_type, const string& counter_stat)
+{
     installDebugFlexCounters(counter_type, counter_stat);
 
     if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
@@ -776,6 +801,28 @@ void DebugCounterOrch::createDropCounter(const string& counter_name, const strin
     else
     {
         m_counterNameToSwitchStatMap->set("", { FieldValueTuple(counter_name, counter_stat) });
+    }
+}
+
+void DebugCounterOrch::onWarmBootEnd()
+{
+    SWSS_LOG_ENTER();
+
+    m_isWarmRestoreStage = false;
+
+    for (const auto& debug_counter : debug_counters)
+    {
+        const string& counter_name = debug_counter.first;
+        DebugCounter *counter = debug_counter.second.get();
+        try
+        {
+            installDebugCounterStat(counter_name, counter->getCounterType(), counter->getDebugCounterSAIStat());
+            SWSS_LOG_NOTICE("Set up stats for drop counter %s after the warm restore", counter_name.c_str());
+        }
+        catch (const std::runtime_error& e)
+        {
+            SWSS_LOG_ERROR("Failed to set up stats for drop counter '%s' after the warm restore: %s", counter_name.c_str(), e.what());
+        }
     }
 }
 
