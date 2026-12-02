@@ -17,6 +17,7 @@
 #include <inttypes.h>
 #include <cassert>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <set>
 #include <algorithm>
@@ -88,6 +89,10 @@ extern bool gMultiAsicVoq;
 #define DEFAULT_HOSTIF_TX_QUEUE 7
 
 #define PORT_SPEED_LIST_DEFAULT_SIZE                     16
+
+// pmon daemon control (skip_xcvrd) - whether xcvrd runs on this platform.
+#define PMON_DAEMON_CONTROL_HWSKU_FILE    "/usr/share/sonic/hwsku/pmon_daemon_control.json"
+#define PMON_DAEMON_CONTROL_PLATFORM_FILE "/usr/share/sonic/platform/pmon_daemon_control.json"
 #define PORT_STATE_POLLING_SEC                            5
 #define PORT_STAT_FLEX_COUNTER_POLLING_INTERVAL_MS     1000
 #define PORT_BUFFER_DROP_STAT_POLLING_INTERVAL_MS     60000
@@ -808,6 +813,11 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
 
     /* Initialize port and vlan table */
     m_portTable = unique_ptr<Table>(new Table(db, APP_PORT_TABLE_NAME));
+
+    // Decide once whether xcvrd publishes SI settings here; gates admin bring-up when it does.
+    m_xcvrdSiSyncExpected = isXcvrdExpectedToRun();
+    SWSS_LOG_NOTICE("SI-settings admin gate: xcvrd %s expected to run",
+                    m_xcvrdSiSyncExpected ? "is" : "is not");
     m_sendToIngressPortTable = unique_ptr<Table>(new Table(db, APP_SEND_TO_INGRESS_PORT_TABLE_NAME));
     m_systemPortTable = unique_ptr<Table>(new Table(db, APP_SYSTEM_PORT_TABLE_NAME));
 
@@ -1912,6 +1922,36 @@ void PortsOrch::increasePortRefCount(const string &alias)
 {
     assert (m_port_ref_count.find(alias) != m_port_ref_count.end());
     m_port_ref_count[alias]++;
+}
+
+// Reads skip_xcvrd from pmon_daemon_control.json (hwsku before platform) to decide whether xcvrd
+// runs on this platform. A missing or unparseable file assumes it does. When it doesn't, the SI
+// admin gate is disabled so ports aren't deferred forever.
+bool PortsOrch::isXcvrdExpectedToRun()
+{
+    for (const auto &path : { std::string(PMON_DAEMON_CONTROL_HWSKU_FILE),
+                              std::string(PMON_DAEMON_CONTROL_PLATFORM_FILE) })
+    {
+        std::ifstream ifs(path);
+        if (!ifs.good())
+        {
+            continue;
+        }
+
+        try
+        {
+            nlohmann::json j;
+            ifs >> j;
+            return !j.value("skip_xcvrd", false);
+        }
+        catch (const std::exception &e)
+        {
+            SWSS_LOG_WARN("Failed to parse %s: %s; assuming xcvrd runs", path.c_str(), e.what());
+            return true;
+        }
+    }
+
+    return true;
 }
 
 void PortsOrch::decreasePortRefCount(const string &alias)
@@ -4955,6 +4995,51 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 // Saved configured admin status
                 bool admin_status = p.m_admin_state_up;
 
+                // SI-settings admin gate: hold a front-panel port's admin-up until xcvrd notifies its
+                // SI settings. programSerdes below bounces the MAC itself, so we only defer here; no
+                // ack is sent back. Gating only Ext ports keeps internal roles from deferring forever.
+                const bool gateAdminOnSi = m_xcvrdSiSyncExpected && isFrontPanelPort(p)
+                                           && p.m_role == Port::Role::Ext;
+                // Only touch the gate map for gated ports, so non-gated ports leave no entry behind.
+                PortAdminSiGate *siGate = gateAdminOnSi ? &m_portAdminSiGate[p.m_alias] : nullptr;
+
+                if (gateAdminOnSi && pCfg.serdes_settings_sync_status.is_set)
+                {
+                    // NOTIFIED/UNAVAIL open the gate; DEFAULT (transceiver removed) re-arms it.
+                    siGate->si_notified =
+                        (pCfg.serdes_settings_sync_status.type != PORT_SI_SETTINGS_DEFAULT);
+                }
+
+                if (gateAdminOnSi && pCfg.admin_status.is_set)
+                {
+                    if (pCfg.admin_status.value && !siGate->si_notified && !p.m_admin_state_up)
+                    {
+                        // Hold admin-up until SI is notified; a later SI-only update replays it.
+                        siGate->admin_up_deferred = true;
+                        pCfg.admin_status.is_set = false;
+                        SWSS_LOG_NOTICE("Port %s: deferring admin-up until SI settings are notified",
+                                        p.m_alias.c_str());
+                    }
+                    else if (!pCfg.admin_status.value)
+                    {
+                        siGate->admin_up_deferred = false;  // explicit admin-down cancels the deferral
+                    }
+                }
+
+                // SI arrived: replay the deferred admin-up (the SI-only update carries no admin_status).
+                // The deferred flag is cleared only after admin-up actually succeeds (below), so a retry
+                // keeps replaying it.
+                if (gateAdminOnSi && siGate->si_notified && siGate->admin_up_deferred && !pCfg.admin_status.is_set)
+                {
+                    pCfg.admin_status.is_set = true;
+                    pCfg.admin_status.value  = true;
+                    pCfg.fieldValueMap[PORT_ADMIN_STATUS] = "up";
+                }
+
+                // Warm restore: the ASIC keeps its serdes and the MAC stays up, so skip re-applying SI
+                // serdes (programSerdes would bounce the MAC and flap the link).
+                const bool siWarmSkipSerdes = m_isWarmRestoreStage && pCfg.serdes_settings_sync_status.is_set;
+
                 if (pCfg.autoneg.is_set)
                 {
                     if (!p.m_an_cfg || p.m_autoneg != pCfg.autoneg.value)
@@ -5591,7 +5676,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (!serdes_attr.empty())
+                if (!serdes_attr.empty() && !siWarmSkipSerdes)
                 {
                     if (p.m_link_training)
                     {
@@ -5626,7 +5711,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (p.m_line_side_id && !line_serdes_attr.empty())
+                if (p.m_line_side_id && !line_serdes_attr.empty() && !siWarmSkipSerdes)
                 {
                     if (!programSerdes(p, p.m_line_side_id, p.m_switch_id, line_serdes_attr))
                     {
@@ -5635,7 +5720,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (p.m_system_side_id && !system_serdes_attr.empty())
+                if (p.m_system_side_id && !system_serdes_attr.empty() && !siWarmSkipSerdes)
                 {
                     if (!programSerdes(p, p.m_system_side_id, p.m_switch_id, system_serdes_attr))
                     {
@@ -5678,6 +5763,12 @@ void PortsOrch::doPortTask(Consumer &consumer)
                             "Set port %s admin status to %s",
                             p.m_alias.c_str(), m_portHlpr.getAdminStatusStr(pCfg).c_str()
                         );
+                    }
+
+                    // Admin-up is done: clear the deferral so a later retry doesn't replay it.
+                    if (gateAdminOnSi && pCfg.admin_status.value)
+                    {
+                        siGate->admin_up_deferred = false;
                     }
                 }
 
@@ -5869,6 +5960,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
             /* Delete port from port list */
             m_portConfigMap.erase(alias);
             m_portList.erase(alias);
+            m_portAdminSiGate.erase(alias);  // don't let a stale SI gate outlive the port (DPB re-create)
             saiOidToAlias.erase(port_id);
 
             SWSS_LOG_NOTICE("Removed port %s", alias.c_str());
