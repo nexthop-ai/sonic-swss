@@ -1924,9 +1924,9 @@ void PortsOrch::increasePortRefCount(const string &alias)
     m_port_ref_count[alias]++;
 }
 
-// Decides whether xcvrd runs on this platform (and so publishes SI). When it doesn't, the SI admin
-// gate is disabled so Ext ports aren't deferred forever. Honors the pmon FEATURE state, then reads
-// skip_xcvrd from pmon_daemon_control.json; a missing or unparseable file assumes xcvrd runs.
+/* Decides whether xcvrd runs on this platform (and so publishes SI). When it doesn't, the SI admin
+ * gate is disabled so Ext ports aren't deferred forever. Honors the pmon FEATURE state, then reads
+ * skip_xcvrd from pmon_daemon_control.json; a missing or unparseable file assumes xcvrd runs. */
 bool PortsOrch::isXcvrdExpectedToRun()
 {
     DBConnector cfgDb("CONFIG_DB", 0);
@@ -1941,8 +1941,8 @@ bool PortsOrch::isXcvrdExpectedToRun()
         return false;
     }
 
-    // On multi-ASIC, /usr/share/sonic/hwsku is the per-ASIC subdir, not the hwsku dir pmon reads.
-    // Prefer /usr/share/sonic/platform/<hwsku> so orchagent and pmon agree on single/multi-ASIC.
+    /* On multi-ASIC, /usr/share/sonic/hwsku is the per-ASIC subdir, not the hwsku dir pmon reads.
+     * Prefer /usr/share/sonic/platform/<hwsku> so orchagent and pmon agree on single/multi-ASIC. */
     std::string hwsku;
     Table deviceMetadataTable(&cfgDb, CFG_DEVICE_METADATA_TABLE_NAME);
     deviceMetadataTable.hget("localhost", "hwsku", hwsku);
@@ -5020,9 +5020,9 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 // Saved configured admin status
                 bool admin_status = p.m_admin_state_up;
 
-                // SI-settings admin gate: hold a front-panel port's admin-up until xcvrd notifies its
-                // SI settings. programSerdes below bounces the MAC itself, so we only defer here; no
-                // ack is sent back. Gating only Ext ports keeps internal roles from deferring forever.
+                /* SI-settings admin gate: hold a front-panel port's admin-up until xcvrd notifies its
+                 * SI settings. programSerdes below bounces the MAC itself, so we only defer here; no
+                 * ack is sent back. Gating only Ext ports keeps internal roles from deferring forever. */
                 const bool gateAdminOnSi = m_xcvrdSiSyncExpected && isFrontPanelPort(p)
                                            && p.m_role == Port::Role::Ext;
                 // Only touch the gate map for gated ports, so non-gated ports leave no entry behind.
@@ -5051,9 +5051,9 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                // SI arrived: replay the deferred admin-up (the SI-only update carries no admin_status).
-                // The deferred flag is cleared only after admin-up actually succeeds (below), so a retry
-                // keeps replaying it.
+                /* SI arrived: replay the deferred admin-up (the SI-only update carries no admin_status).
+                 * The deferred flag is cleared only after admin-up actually succeeds (below), so a retry
+                 * keeps replaying it. */
                 if (gateAdminOnSi && siGate->si_notified && siGate->admin_up_deferred && !pCfg.admin_status.is_set)
                 {
                     pCfg.admin_status.is_set = true;
@@ -5061,8 +5061,8 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     pCfg.fieldValueMap[PORT_ADMIN_STATUS] = "up";
                 }
 
-                // Mark the hold in STATE_DB so a port waiting on SI (empty cages included) isn't
-                // mistaken for a plain link-down. Cleared once notified or set admin-down.
+                /* Mark the hold in STATE_DB so a port waiting on SI (empty cages included) isn't
+                 * mistaken for a plain link-down. Cleared once notified or set admin-down. */
                 if (gateAdminOnSi)
                 {
                     if (siGate->admin_up_deferred && !siGate->si_notified)
@@ -5075,8 +5075,8 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                // Warm restore: the ASIC keeps its serdes and the MAC stays up, so skip re-applying SI
-                // serdes (programSerdes would bounce the MAC and flap the link).
+                /* Warm restore: the ASIC keeps its serdes and the MAC stays up, so skip re-applying SI
+                 * serdes (programSerdes would bounce the MAC and flap the link). */
                 const bool siWarmSkipSerdes = m_isWarmRestoreStage && pCfg.serdes_settings_sync_status.is_set;
 
                 if (pCfg.autoneg.is_set)
@@ -5717,8 +5717,8 @@ void PortsOrch::doPortTask(Consumer &consumer)
 
                 if (!serdes_attr.empty() && !siWarmSkipSerdes)
                 {
-                    // Gated-port serdes come from xcvrd with the notification; programming them before
-                    // one arrived means another producer wrote them.
+                    /* Gated-port serdes come from xcvrd with the notification; programming them before
+                     * one arrived means another producer wrote them. */
                     if (gateAdminOnSi && !siGate->si_notified)
                     {
                         SWSS_LOG_WARN("Port %s: programming serdes with no SI notification on an SI-gated "
