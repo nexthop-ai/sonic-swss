@@ -1924,13 +1924,38 @@ void PortsOrch::increasePortRefCount(const string &alias)
     m_port_ref_count[alias]++;
 }
 
-// Reads skip_xcvrd from pmon_daemon_control.json (hwsku before platform) to decide whether xcvrd
-// runs on this platform. A missing or unparseable file assumes it does. When it doesn't, the SI
-// admin gate is disabled so ports aren't deferred forever.
+// Decides whether xcvrd runs on this platform (and so publishes SI). When it doesn't, the SI admin
+// gate is disabled so Ext ports aren't deferred forever. Honors the pmon FEATURE state, then reads
+// skip_xcvrd from pmon_daemon_control.json; a missing or unparseable file assumes xcvrd runs.
 bool PortsOrch::isXcvrdExpectedToRun()
 {
-    for (const auto &path : { std::string(PMON_DAEMON_CONTROL_HWSKU_FILE),
-                              std::string(PMON_DAEMON_CONTROL_PLATFORM_FILE) })
+    DBConnector cfgDb("CONFIG_DB", 0);
+
+    // pmon disabled => xcvrd never runs / never publishes SI => don't gate (else Ext ports strand).
+    Table featureTable(&cfgDb, "FEATURE");
+    std::string pmonState;
+    if (featureTable.hget("pmon", "state", pmonState) &&
+        (pmonState == "disabled" || pmonState == "always_disabled"))
+    {
+        SWSS_LOG_NOTICE("pmon feature state is '%s'; xcvrd not expected to run", pmonState.c_str());
+        return false;
+    }
+
+    // On multi-ASIC, /usr/share/sonic/hwsku is the per-ASIC subdir, not the hwsku dir pmon reads.
+    // Prefer /usr/share/sonic/platform/<hwsku> so orchagent and pmon agree on single/multi-ASIC.
+    std::string hwsku;
+    Table deviceMetadataTable(&cfgDb, CFG_DEVICE_METADATA_TABLE_NAME);
+    deviceMetadataTable.hget("localhost", "hwsku", hwsku);
+
+    std::vector<std::string> paths;
+    if (!hwsku.empty())
+    {
+        paths.push_back("/usr/share/sonic/platform/" + hwsku + "/pmon_daemon_control.json");
+    }
+    paths.push_back(PMON_DAEMON_CONTROL_HWSKU_FILE);
+    paths.push_back(PMON_DAEMON_CONTROL_PLATFORM_FILE);
+
+    for (const auto &path : paths)
     {
         std::ifstream ifs(path);
         if (!ifs.good())
@@ -5036,6 +5061,20 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     pCfg.fieldValueMap[PORT_ADMIN_STATUS] = "up";
                 }
 
+                // Mark the hold in STATE_DB so a port waiting on SI (empty cages included) isn't
+                // mistaken for a plain link-down. Cleared once notified or set admin-down.
+                if (gateAdminOnSi)
+                {
+                    if (siGate->admin_up_deferred && !siGate->si_notified)
+                    {
+                        m_portStateTable.hset(p.m_alias, "si_admin_gate", "deferred");
+                    }
+                    else
+                    {
+                        m_portStateTable.hdel(p.m_alias, "si_admin_gate");
+                    }
+                }
+
                 // Warm restore: the ASIC keeps its serdes and the MAC stays up, so skip re-applying SI
                 // serdes (programSerdes would bounce the MAC and flap the link).
                 const bool siWarmSkipSerdes = m_isWarmRestoreStage && pCfg.serdes_settings_sync_status.is_set;
@@ -5678,6 +5717,14 @@ void PortsOrch::doPortTask(Consumer &consumer)
 
                 if (!serdes_attr.empty() && !siWarmSkipSerdes)
                 {
+                    // Gated-port serdes come from xcvrd with the notification; programming them before
+                    // one arrived means another producer wrote them.
+                    if (gateAdminOnSi && !siGate->si_notified)
+                    {
+                        SWSS_LOG_WARN("Port %s: programming serdes with no SI notification on an SI-gated "
+                                      "port; serdes should come from xcvrd stamped with si_settings_notification",
+                                      p.m_alias.c_str());
+                    }
                     if (p.m_link_training)
                     {
                         SWSS_LOG_NOTICE("Save port %s serdes attributes for LT", p.m_alias.c_str());
@@ -5961,6 +6008,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
             m_portConfigMap.erase(alias);
             m_portList.erase(alias);
             m_portAdminSiGate.erase(alias);  // don't let a stale SI gate outlive the port (DPB re-create)
+            m_portStateTable.hdel(alias, "si_admin_gate");
             saiOidToAlias.erase(port_id);
 
             SWSS_LOG_NOTICE("Removed port %s", alias.c_str());
