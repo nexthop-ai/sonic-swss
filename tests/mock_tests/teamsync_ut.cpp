@@ -1,5 +1,6 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <cerrno>
 #include <dlfcn.h>
 #include <stdexcept>
 #include <team.h>
@@ -12,69 +13,19 @@
 #undef private
 #include "mock_table.h"
 
+namespace mock_libteam
+{
+    extern int registeredHandlers;
+}
+
 static unsigned int (*callback_sleep)(unsigned int seconds) = NULL;
 static int (*callback_team_init)(struct team_handle *th, uint32_t ifindex) = NULL;
 static int (*callback_team_change_handler)(struct team_handle *th, struct team_change_handler *handler, void *priv) = NULL;
 static int (*callback_teamdctl_connect)(struct teamdctl *tdc, const char *team_name, const char *addr, const char *cli_type) = NULL;
 static int (*callback_teamdctl_config_get_raw_direct)(struct teamdctl *tdc, char **response) = NULL;
 static void (*callback_teamdctl_disconnect)(struct teamdctl *tdc) = NULL;
-<<<<<<< HEAD
-=======
-namespace teamsync_test
-{
-    /* teamd state items the mocked teamdctl answers with; any other path is "no such item" */
-    std::map<std::string, std::string> teamdctlStateItems;
-    /* When set, every teamdctl connect and request fails with it */
-    int teamdctlError;
-    /* When set, teamdctl_alloc() fails */
-    bool teamdctlAllocFails;
-    /* When set, the mocked teamd config read fails with it */
-    int teamdctlConfigError;
-    /* teamdctl handles allocated and not yet freed */
-    int teamdctlLive;
-}
-
-struct teamdctl *teamdctl_alloc(void)
-{
-    if (teamsync_test::teamdctlAllocFails)
-    {
-        return nullptr;
-    }
-    struct teamdctl *(*realfunc)(void) =
-        (struct teamdctl *(*)(void))(dlsym(RTLD_NEXT, "teamdctl_alloc"));
-    struct teamdctl *tdc = realfunc();
-    if (tdc)
-    {
-        teamsync_test::teamdctlLive++;
-    }
-    return tdc;
-}
-
-void teamdctl_free(struct teamdctl *tdc)
-{
-    teamsync_test::teamdctlLive--;
-    void (*realfunc)(struct teamdctl *) =
-        (void (*)(struct teamdctl *))(dlsym(RTLD_NEXT, "teamdctl_free"));
-    realfunc(tdc);
-}
-
-int teamdctl_state_item_value_get(struct teamdctl *, const char *item_path, char **p_value)
-{
-    if (teamsync_test::teamdctlError)
-    {
-        return teamsync_test::teamdctlError;
-    }
-    auto it = teamsync_test::teamdctlStateItems.find(item_path);
-    if (it == teamsync_test::teamdctlStateItems.end())
-    {
-        return -EINVAL;
-    }
-    *p_value = strdup(it->second.c_str());
-    return 0;
-}
-
-static int sleep_calls = 0;
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
+static struct teamdctl *(*callback_teamdctl_alloc)(void) = NULL;
+static int teamInitCalls = 0;
 
 static unsigned int cb_sleep(unsigned int seconds)
 {
@@ -95,6 +46,7 @@ unsigned int sleep(unsigned int seconds)
 
 static int cb_team_init(struct team_handle *th, uint32_t ifindex)
 {
+    teamInitCalls++;
     return 0;
 }
 
@@ -141,16 +93,36 @@ int teamdctl_connect(struct teamdctl *tdc, const char *team_name, const char *ad
     return realfunc(tdc, team_name, addr, cli_type);
 }
 
+static int cb_teamdctl_connect_force_error(struct teamdctl *tdc, const char *team_name, const char *addr, const char *cli_type)
+{
+    return -ECONNREFUSED;
+}
+
+static struct teamdctl *cb_teamdctl_alloc_force_error(void)
+{
+    return NULL;
+}
+
+struct teamdctl *teamdctl_alloc(void)
+{
+    if (callback_teamdctl_alloc)
+    {
+        return callback_teamdctl_alloc();
+    }
+    struct teamdctl *(*realfunc)(void) =
+        (struct teamdctl *(*)(void))(dlsym (RTLD_NEXT, "teamdctl_alloc"));
+    return realfunc();
+}
+
 static int cb_teamdctl_config_get_raw_direct_force_error(struct teamdctl *tdc, char **response)
 {
     // Forced error
     return 1;
 }
 
-/* Succeeds unless teamsync_test::teamdctlConfigError is set */
-static int cb_teamdctl_config_get_raw_direct(struct teamdctl *tdc, char **response)
+static int cb_teamdctl_config_get_raw_direct_success(struct teamdctl *tdc, char **response)
 {
-    return teamsync_test::teamdctlConfigError;
+    return 0;
 }
 
 int teamdctl_config_get_raw_direct(struct teamdctl *tdc, char **response)
@@ -192,6 +164,9 @@ namespace teamportsync_test
             callback_teamdctl_connect = NULL;
             callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct_force_error;
             callback_teamdctl_disconnect = cb_teamdctl_disconnect;
+            callback_teamdctl_alloc = NULL;
+            teamInitCalls = 0;
+            mock_libteam::registeredHandlers = 0;
         }
 
         virtual void TearDown() override
@@ -202,8 +177,56 @@ namespace teamportsync_test
             callback_teamdctl_connect = NULL;
             callback_teamdctl_config_get_raw_direct = NULL;
             callback_teamdctl_disconnect = NULL;
+            callback_teamdctl_alloc = NULL;
+        }
+
+        /* Constructs TeamPortSync with the current mocks and expects every retry
+         * to fail with `error`, leaving no change handler registered. */
+        void expectInitFailureReleasesHandler(const char *error)
+        {
+            callback_team_init = cb_team_init;
+            callback_team_change_handler = cb_team_change_handler;
+            try {
+                swss::TeamSync::TeamPortSync("testLag", 4, NULL);
+                FAIL();
+            } catch (std::runtime_error &exception) {
+                EXPECT_THAT(exception.what(), testing::HasSubstr(error));
+            }
+            EXPECT_EQ(teamInitCalls, 3);
+            EXPECT_EQ(mock_libteam::registeredHandlers, 0);
         }
     };
+
+    TEST_F(TeamPortSyncTest, TeamdctlAllocFailureReleasesHandler)
+    {
+        callback_teamdctl_alloc = cb_teamdctl_alloc_force_error;
+        expectInitFailureReleasesHandler("Unable to allocate teamdctl socket");
+    }
+
+    TEST_F(TeamPortSyncTest, TeamdctlConnectFailureReleasesHandler)
+    {
+        callback_teamdctl_connect = cb_teamdctl_connect_force_error;
+        expectInitFailureReleasesHandler("Unable to connect to teamd");
+    }
+
+    TEST_F(TeamPortSyncTest, TeamdctlConfigFailureReleasesHandler)
+    {
+        callback_teamdctl_connect = cb_teamdctl_connect;
+        expectInitFailureReleasesHandler("Unable to get config from teamd");
+    }
+
+    TEST_F(TeamPortSyncTest, DestructorReleasesHandler)
+    {
+        callback_team_init = cb_team_init;
+        callback_team_change_handler = cb_team_change_handler;
+        callback_teamdctl_connect = cb_teamdctl_connect;
+        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct_success;
+        {
+            swss::TeamSync::TeamPortSync portSync("testLag", 4, NULL);
+            EXPECT_EQ(mock_libteam::registeredHandlers, 1);
+        }
+        EXPECT_EQ(mock_libteam::registeredHandlers, 0);
+    }
 
     TEST_F(TeamPortSyncTest, TestInvalidIfIndex)
     {
@@ -243,7 +266,7 @@ namespace teamportsync_test
         callback_team_init = cb_team_init;
         callback_team_change_handler = cb_team_change_handler;
         callback_teamdctl_connect = cb_teamdctl_connect;
-        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct;
+        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct_success;
         swss::TeamSync::TeamPortSync("testLag", 4, NULL);
     }
 }
@@ -258,14 +281,7 @@ namespace teamsync_test
         callback_teamdctl_connect = NULL;
         callback_teamdctl_config_get_raw_direct = NULL;
         callback_teamdctl_disconnect = NULL;
-<<<<<<< HEAD
-=======
-        teamdctlStateItems.clear();
-        teamdctlError = 0;
-        teamdctlAllocFails = false;
-        teamdctlConfigError = 0;
-        teamdctlLive = 0;
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
+        callback_teamdctl_alloc = NULL;
     }
 
     void setTeamSyncSuccessMocks()
@@ -274,7 +290,7 @@ namespace teamsync_test
         callback_team_init = cb_team_init;
         callback_team_change_handler = cb_team_change_handler;
         callback_teamdctl_connect = cb_teamdctl_connect;
-        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct;
+        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct_success;
         callback_teamdctl_disconnect = cb_teamdctl_disconnect;
     }
 
@@ -333,7 +349,7 @@ namespace teamsync_test
         callback_team_init = cb_team_init;
         callback_team_change_handler = cb_team_change_handler;
         callback_teamdctl_connect = cb_teamdctl_connect;
-        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct;
+        callback_teamdctl_config_get_raw_direct = cb_teamdctl_config_get_raw_direct_success;
 
         swss::DBConnector db(0, "localhost", 0, 0);
         swss::DBConnector stateDb(1, "localhost", 0, 0);

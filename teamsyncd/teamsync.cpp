@@ -251,12 +251,6 @@ const struct team_change_handler TeamSync::TeamPortSync::gPortChangeHandler = {
 TeamSync::TeamPortSync::TeamPortSync(const string &lagName, int ifindex,
                                      ProducerStateTable *lagMemberTable) :
     m_lagMemberTable(lagMemberTable),
-<<<<<<< HEAD
-=======
-    m_team(NULL),
-    m_teamdctl(NULL),
-    m_teamdConnected(false),
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
     m_lagName(lagName),
     m_ifindex(ifindex)
 {
@@ -292,41 +286,36 @@ TeamSync::TeamPortSync::TeamPortSync(const string &lagName, int ifindex,
                                    "Unable to register port change event");
             }
 
-            struct teamdctl *m_teamdctl = teamdctl_alloc();
-            if (!m_teamdctl)
+            struct teamdctl *teamdctl = teamdctl_alloc();
+            if (!teamdctl)
             {
                 releaseTeam();
                 throw system_error(make_error_code(errc::address_not_available),
                                    "Unable to allocate teamdctl socket");
             }
 
-            err = teamdctl_connect(m_teamdctl, lagName.c_str(), nullptr, "usock");
+            err = teamdctl_connect(teamdctl, lagName.c_str(), nullptr, "usock");
             if (err)
             {
                 releaseTeam();
-                releaseTeamdctl();
+                teamdctl_free(teamdctl);
                 throw system_error(make_error_code(errc::connection_refused),
                                    "Unable to connect to teamd");
             }
-            m_teamdConnected = true;
 
             char *response;
-            err = teamdctl_config_get_raw_direct(m_teamdctl, &response);
+            err = teamdctl_config_get_raw_direct(teamdctl, &response);
             if (err)
             {
                 releaseTeam();
-                releaseTeamdctl();
+                teamdctl_disconnect(teamdctl);
+                teamdctl_free(teamdctl);
                 throw system_error(make_error_code(errc::io_error),
                                    "Unable to get config from teamd (to prove that it is running and alive)");
             }
 
-<<<<<<< HEAD
-            teamdctl_disconnect(m_teamdctl);
-            teamdctl_free(m_teamdctl);
-=======
-            /* Kept open for teamdGet(), where a state item teamd lacks is an expected reply */
-            teamdctl_set_log_priority(m_teamdctl, LOG_CRIT);
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
+            teamdctl_disconnect(teamdctl);
+            teamdctl_free(teamdctl);
 
             break;
         }
@@ -356,30 +345,11 @@ void TeamSync::TeamPortSync::releaseTeam()
         team_free(m_team);
         m_team = NULL;
     }
-<<<<<<< HEAD
-=======
-}
-
-/* teamdctl_free() is not NULL-safe */
-void TeamSync::TeamPortSync::releaseTeamdctl()
-{
-    if (m_teamdctl)
-    {
-        if (m_teamdConnected)
-        {
-            teamdctl_disconnect(m_teamdctl);
-        }
-        teamdctl_free(m_teamdctl);
-        m_teamdctl = NULL;
-    }
-    m_teamdConnected = false;
 }
 
 TeamSync::TeamPortSync::~TeamPortSync()
 {
     releaseTeam();
-    releaseTeamdctl();
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
 }
 
 int TeamSync::TeamPortSync::onChange()

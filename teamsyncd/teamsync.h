@@ -52,14 +52,8 @@ public:
                                 team_change_type_mask_t type_mask);
         static const struct team_change_handler gPortChangeHandler;
     private:
-<<<<<<< HEAD
-=======
         void releaseTeam();
-        void releaseTeamdctl();
-        std::string teamdGet(const std::string &path);
-        bool teamdEnabled(const std::string &member);
 
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
         ProducerStateTable *m_lagMemberTable;
         struct team_handle *m_team;
         std::string m_lagName;

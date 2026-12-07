@@ -1,34 +1,9 @@
-<<<<<<< HEAD
-=======
-#include <cerrno>
-#include <cstddef>
-#include <cstring>
-#include <team.h>
-#include "mock_libteam.h"
-
 namespace mock_libteam
 {
-    std::vector<Port> ports;
-    std::map<std::string, unsigned int> kernel_links;
-    int registeredHandlers;
+    /* Handlers currently registered, so tests can catch one left behind */
+    int registeredHandlers = 0;
 }
 
-using mock_libteam::Port;
-using mock_libteam::ports;
-
-static Port *findPort(uint32_t ifindex)
-{
-    for (auto &port : ports)
-    {
-        if (port.ifindex == ifindex)
-        {
-            return &port;
-        }
-    }
-    return nullptr;
-}
-
->>>>>>> 16634248 (NOS-23898: [teamsyncd] unregister the change handler when LAG init fails (#1988))
 extern "C"
 {
 
