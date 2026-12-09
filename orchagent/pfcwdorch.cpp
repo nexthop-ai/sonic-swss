@@ -13,6 +13,10 @@
 #include "schema.h"
 #include "subscriberstatetable.h"
 #include "warm_restart.h"
+<<<<<<< HEAD
+=======
+
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 
 extern sai_object_id_t gSwitchId;
 extern sai_switch_api_t* sai_switch_api;
@@ -69,6 +73,11 @@ PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
     m_stateTable->del(PFC_WD_STATE_KEY);
 
     clearPreviousRunState();
+
+    if (!WarmStart::isWarmStart())
+    {
+        closeStormsOnColdStart();
+    }
 
     if (!WarmStart::isWarmStart())
     {
@@ -687,6 +696,231 @@ static uint64_t storedCount(const shared_ptr<Table>& state, const string& key, c
 }
 
 void PfcWdBaseOrch::clearStormLog(const string& portAlias)
+<<<<<<< HEAD
+=======
+{
+    SWSS_LOG_ENTER();
+
+    try
+    {
+        for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
+        {
+            m_queueStateTable->del(stormKey(portAlias, i));
+            m_stormHistoryTable->del(stormKey(portAlias, i));
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to clear PFC watchdog storm records for %s: %s",
+                      portAlias.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::closeStormsOnColdStart()
+{
+    SWSS_LOG_ENTER();
+
+    try
+    {
+        vector<string> keys;
+        m_queueStateTable->getKeys(keys);
+        for (const auto& key : keys)
+        {
+            m_queueStateTable->del(key);
+        }
+
+        const string now = to_string(nowMicroseconds());
+        keys.clear();
+        m_stormHistoryTable->getKeys(keys);
+        for (const auto& key : keys)
+        {
+            uint64_t n = 0;
+            string detected;
+            if (openStorm(m_stormHistoryTable, key, n, detected))
+            {
+                m_stormHistoryTable->hset(key, stormField(n, PFC_WD_STORM_HISTORY_INTERRUPTED), now);
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to close PFC watchdog storm records on cold start: %s", e.what());
+    }
+}
+
+void PfcWdBaseOrch::interruptStorm(const string& portAlias, uint8_t queueIndex)
+{
+    SWSS_LOG_ENTER();
+
+    const string key = stormKey(portAlias, queueIndex);
+    try
+    {
+        uint64_t n = 0;
+        string detected;
+        if (openStorm(m_stormHistoryTable, key, n, detected))
+        {
+            m_stormHistoryTable->hset(key, stormField(n, PFC_WD_STORM_HISTORY_INTERRUPTED),
+                                      to_string(nowMicroseconds()));
+            m_queueStateTable->hset(key, PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_INTERRUPTED);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to interrupt PFC watchdog storm record for %s: %s",
+                      key.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::interruptStormsExcept(const std::set<std::string>& running)
+{
+    SWSS_LOG_ENTER();
+
+    vector<string> keys;
+    try
+    {
+        m_stormHistoryTable->getKeys(keys);
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to read PFC watchdog storm records: %s", e.what());
+        return;
+    }
+
+    for (const auto& key : keys)
+    {
+        if (running.count(key) != 0)
+        {
+            continue;
+        }
+
+        const size_t sep = key.rfind('|');
+        uint64_t queueIndex = 0;
+        if (sep == string::npos || !parseDecimal(key.substr(sep + 1), queueIndex) || queueIndex >= PFC_WD_TC_MAX)
+        {
+            SWSS_LOG_WARN("Ignoring malformed PFC watchdog storm record key %s", key.c_str());
+            continue;
+        }
+        interruptStorm(key.substr(0, sep), static_cast<uint8_t>(queueIndex));
+    }
+}
+
+void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIndex)
+{
+    SWSS_LOG_ENTER();
+
+    const string key = stormKey(portAlias, queueIndex);
+    try
+    {
+        uint64_t n = 0;
+        string detected;
+        if (openStorm(m_stormHistoryTable, key, n, detected))
+        {
+            // Still open, e.g. replayed after a warm restart: same storm.
+            return;
+        }
+
+        const string now = to_string(nowMicroseconds());
+
+        m_queueStateTable->set(key, {
+            {PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_DETECTED},
+            {PFC_WD_QUEUE_STATE_DETECTION_COUNT,
+             to_string(storedCount(m_queueStateTable, key, PFC_WD_QUEUE_STATE_DETECTION_COUNT) + 1)},
+            {PFC_WD_QUEUE_STATE_RESTORATION_COUNT,
+             to_string(storedCount(m_queueStateTable, key, PFC_WD_QUEUE_STATE_RESTORATION_COUNT))},
+            {PFC_WD_QUEUE_STATE_LAST_DETECTION_TIME, now},
+        });
+
+        string last;
+        if (!m_stormHistoryTable->hget(key, PFC_WD_STORM_HISTORY_LAST_STORM, last) ||
+            !parseDecimal(last, n))
+        {
+            n = 0;
+        }
+        n++;
+
+        m_stormHistoryTable->set(key, {
+            {PFC_WD_STORM_HISTORY_LAST_STORM, to_string(n)},
+            {stormField(n, PFC_WD_STORM_HISTORY_DETECTED), now},
+            {stormField(n, PFC_WD_STORM_HISTORY_MECHANISM), recoveryMechanism()},
+        });
+
+        if (n > PFC_WD_STORM_HISTORY_DEPTH)
+        {
+            const uint64_t old = n - PFC_WD_STORM_HISTORY_DEPTH;
+            vector<string> fields;
+            for (const char* suffix : {PFC_WD_STORM_HISTORY_DETECTED, PFC_WD_STORM_HISTORY_RESTORED,
+                                       PFC_WD_STORM_HISTORY_DURATION_MS, PFC_WD_STORM_HISTORY_TX_PACKETS,
+                                       PFC_WD_STORM_HISTORY_TX_DROPPED, PFC_WD_STORM_HISTORY_RX_PACKETS,
+                                       PFC_WD_STORM_HISTORY_RX_DROPPED, PFC_WD_STORM_HISTORY_MECHANISM,
+                                       PFC_WD_STORM_HISTORY_INTERRUPTED})
+            {
+                fields.push_back(stormField(old, suffix));
+            }
+            // One HDEL for the whole pruned storm.
+            m_stateDb->hdel(m_stormHistoryTable->getTableName()
+                            + m_stormHistoryTable->getTableNameSeparator() + key, fields);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to record PFC watchdog storm detection for %s: %s",
+                      key.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::recordStormRestored(const string& portAlias, uint8_t queueIndex,
+                                        sai_object_id_t queueId)
+{
+    SWSS_LOG_ENTER();
+
+    const string key = stormKey(portAlias, queueIndex);
+    try
+    {
+        const uint64_t nowUs = nowMicroseconds();
+        const string now = to_string(nowUs);
+
+        vector<FieldValueTuple> state = {
+            {PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_RESTORED},
+            {PFC_WD_QUEUE_STATE_RESTORATION_COUNT,
+             to_string(storedCount(m_queueStateTable, key, PFC_WD_QUEUE_STATE_RESTORATION_COUNT) + 1)},
+            {PFC_WD_QUEUE_STATE_LAST_RESTORATION_TIME, now},
+        };
+
+        uint64_t n = 0;
+        string detected;
+        if (openStorm(m_stormHistoryTable, key, n, detected))
+        {
+            uint64_t detectUs = 0;
+            const string durationMs = to_string((parseDecimal(detected, detectUs) && nowUs >= detectUs)
+                                                ? (nowUs - detectUs) / 1000 : 0);
+            const auto stats = getQueueStats(m_countersTable, sai_serialize_object_id(queueId));
+
+            m_stormHistoryTable->set(key, {
+                {stormField(n, PFC_WD_STORM_HISTORY_RESTORED), now},
+                {stormField(n, PFC_WD_STORM_HISTORY_DURATION_MS), durationMs},
+                {stormField(n, PFC_WD_STORM_HISTORY_TX_PACKETS), to_string(stats.txPktLast)},
+                {stormField(n, PFC_WD_STORM_HISTORY_TX_DROPPED), to_string(stats.txDropPktLast)},
+                {stormField(n, PFC_WD_STORM_HISTORY_RX_PACKETS), to_string(stats.rxPktLast)},
+                {stormField(n, PFC_WD_STORM_HISTORY_RX_DROPPED), to_string(stats.rxDropPktLast)},
+            });
+            state.emplace_back(PFC_WD_QUEUE_STATE_STORM_DURATION_MS, durationMs);
+        }
+
+        m_queueStateTable->set(key, state);
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to record PFC watchdog storm restoration for %s: %s",
+                      key.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::beginStormCounters(const shared_ptr<Table>& countersTable,
+                                       const string& queueIdStr,
+                                       PfcWdHwStats hwStats,
+                                       PfcWdHwStats& baseline,
+                                       const std::vector<swss::FieldValueTuple>& queueFvs)
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 {
     SWSS_LOG_ENTER();
 

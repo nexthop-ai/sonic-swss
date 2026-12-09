@@ -924,6 +924,7 @@ void PfcWdHwOrch::clearQueueCounterState(sai_object_id_t queueId)
 {
     SWSS_LOG_ENTER();
 
+<<<<<<< HEAD
     const string queueIdStr = sai_serialize_object_id(queueId);
 
     // A queue torn down mid storm is restored by the teardown, not by the
@@ -938,6 +939,58 @@ void PfcWdHwOrch::clearQueueCounterState(sai_object_id_t queueId)
     // Only the status is removed; the accumulated counters stay for
     // `show pfcwd stats`.
     getCountersTable()->hdel(queueIdStr, PFC_WD_QUEUE_STATUS);
+=======
+    for (auto tc : losslessTc)
+    {
+        if (tc >= port.m_queue_ids.size())
+        {
+            continue;
+        }
+
+        sai_object_id_t queueId = port.m_queue_ids[tc];
+
+        // The SAI reports a deadlock only when a queue enters or leaves recovery. A queue that
+        // entered it while syncd was down, during a warm reboot, raises no event, so read it.
+        bool inRecovery = false;
+        if (m_dlrStateReadable)
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_QUEUE_ATTR_PFC_DLR_STATUS;
+            attr.value.booldata = false;
+
+            sai_status_t status = sai_queue_api->get_queue_attribute(queueId, 1, &attr);
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_WARN("Failed to read PFC deadlock recovery state of port %s TC %d queue 0x%" PRIx64 ": %d",
+                              port.m_alias.c_str(), tc, queueId, status);
+            }
+            else
+            {
+                inRecovery = attr.value.booldata;
+            }
+        }
+
+        if (!inRecovery)
+        {
+            // A storm the history still shows open is not running, or cannot be seen to
+            // be: its RECOVERED was lost while orchagent was down. Close it so the next
+            // DETECTED starts a new storm instead of resuming it.
+            interruptStorm(port.m_alias, tc);
+            continue;
+        }
+
+        // A storm that began before a fast or warm reboot shut orchagent down was already
+        // reported and counted (COUNTERS_DB survives the restart); carry it on silently.
+        vector<FieldValueTuple> fvs;
+        getCountersTable()->get(sai_serialize_object_id(queueId), fvs);
+        auto stats = PfcWdBaseOrch::parseQueueStats(fvs);
+        bool reported = stats.detectCount > stats.restoreCount;
+
+        SWSS_LOG_NOTICE("Port %s TC %d queue 0x%" PRIx64 " is already in PFC deadlock recovery%s",
+                        port.m_alias.c_str(), tc, queueId, reported ? ", storm already reported" : "");
+        markQueueStormed(queueId, !reported);
+    }
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 }
 
 bool PfcWdHwOrch::disableHwWatchdog(const Port& port, bool bestEffort)
@@ -980,10 +1033,21 @@ bool PfcWdHwOrch::disableHwWatchdog(const Port& port, bool bestEffort)
             continue;
         }
 
+<<<<<<< HEAD
         clearQueueCounterState(queueId);
         // The hardware stops watching the queue, so a storm still open in the
         // history ends here instead of waiting for a RECOVERED that cannot come.
         interruptStorm(port.m_alias, tc);
+=======
+        clearStatHistoryState(port.m_port_id, queueId, tc);
+        getCountersTable()->hdel(sai_serialize_object_id(queueId), PFC_WD_QUEUE_STATUS);
+
+        // The hardware stops watching the queue, so a storm still open in the
+        // history ends here instead of waiting for a RECOVERED that cannot come.
+        interruptStorm(port.m_alias, tc);
+
+        // Remove from queue→port mapping
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
         m_queueToPortMap.erase(queueId);
         m_stormedQueues.erase(queueId);
     }
@@ -1010,6 +1074,22 @@ bool PfcWdHwOrch::disableHwWatchdog(const Port& port, bool bestEffort)
         {
             ++it;
         }
+<<<<<<< HEAD
+=======
+
+        if (m_pfcwdFlexCounterManager)
+        {
+            m_pfcwdFlexCounterManager->clearCounterIdList(it->first, SAI_OBJECT_TYPE_QUEUE);
+        }
+        clearStatHistoryState(it->second.port_id, it->first, it->second.queue_index);
+        getCountersTable()->hdel(sai_serialize_object_id(it->first), PFC_WD_QUEUE_STATUS);
+        interruptStorm(it->second.port_alias, it->second.queue_index);
+        m_stormedQueues.erase(it->first);
+        forgetQueueBaseline(it->first);
+        m_txDropsBeforeStorm.erase(it->first);
+        m_settlingQueues.erase(it->first);
+        it = m_queueToPortMap.erase(it);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
     }
 
     // A queue that could not be disabled is still armed, so the port keeps its

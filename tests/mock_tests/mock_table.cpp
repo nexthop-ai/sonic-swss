@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "table.h"
 #include "producerstatetable.h"
 #include "producertable.h"
@@ -284,6 +285,47 @@ namespace swss
         return removed;
     }
 
+<<<<<<< HEAD
+=======
+    int64_t DBConnector::hdel(const std::string &key, const std::vector<std::string> &fields)
+    {
+        int64_t removed = 0;
+        for (const auto &field : fields)
+        {
+            removed += hdel(key, field);
+        }
+
+        // Table writes live under gDB[db][table][row] while a raw redis key is
+        // "<table><sep><row>": drop the fields there too, as redis would.
+        for (auto &table : gDB[getDbId()])
+        {
+            const auto &name = table.first;
+            if (key.size() <= name.size() + 1 || key.compare(0, name.size(), name) != 0 ||
+                (key[name.size()] != '|' && key[name.size()] != ':'))
+            {
+                continue;
+            }
+            auto row = table.second.find(key.substr(name.size() + 1));
+            if (row == table.second.end())
+            {
+                continue;
+            }
+            std::vector<FieldValueTuple> kept;
+            for (const auto &fv : row->second)
+            {
+                if (std::find(fields.begin(), fields.end(), fvField(fv)) != fields.end())
+                {
+                    removed++;
+                    continue;
+                }
+                kept.push_back(fv);
+            }
+            row->second = kept;
+        }
+        return removed;
+    }
+
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
     void DBConnector::hset(const std::string &key, const std::string &field, const std::string &value)
     {
         FieldValueTuple fvp(field, value);

@@ -194,11 +194,23 @@ protected:
 
     // Mark the queue's open storm interrupted: handling ended without a restore.
     void interruptStorm(const string& portAlias, uint8_t queueIndex);
+<<<<<<< HEAD
+=======
+    // Interrupt every open storm except those of the <port>|<queue> keys given.
+    void interruptStormsExcept(const std::set<std::string>& running);
+
+    string m_platform = "";
+    shared_ptr<FlexCounterTaggedCachedManager<sai_object_type_t>> m_pfcwdFlexCounterManager;
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 
     // Recovery mechanism recorded with each storm
     virtual const char* recoveryMechanism() const { return PFC_WD_RECOVERY_SOFTWARE; }
 
+<<<<<<< HEAD
     // Helper to convert counter IDs to string set for FlexCounter
+=======
+    // Convert counter IDs to string set for FlexCounter
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
     template <typename T>
     static unordered_set<string> counterIdsToStr(const vector<T> ids, string (*convert)(T))
     {

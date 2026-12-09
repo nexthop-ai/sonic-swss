@@ -28,6 +28,10 @@
 #define PFC_WD_QUEUE_STATE_STATUS                "status"
 #define PFC_WD_QUEUE_STATE_STATUS_DETECTED       "storm_detected"
 #define PFC_WD_QUEUE_STATE_STATUS_RESTORED       "storm_restored"
+<<<<<<< HEAD
+=======
+#define PFC_WD_QUEUE_STATE_STATUS_INTERRUPTED    "storm_interrupted"
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 #define PFC_WD_QUEUE_STATE_DETECTION_COUNT       "detection_count"
 #define PFC_WD_QUEUE_STATE_RESTORATION_COUNT     "restoration_count"
 #define PFC_WD_QUEUE_STATE_LAST_DETECTION_TIME   "last_detection_time"
@@ -50,8 +54,14 @@
 // Set instead of restored when the storm's handling ended without a restoration
 #define PFC_WD_STORM_HISTORY_INTERRUPTED           "interrupted"
 
+<<<<<<< HEAD
 // One sample of a monitored queue's raw counters: from SAI for the software
 // watchdog, from COUNTERS_DB for the hardware one.
+=======
+// One sample of the raw hardware counters backing a watchdog-monitored queue,
+// from the COUNTERS_DB values FlexCounter publishes. The software watchdog also
+// reads the RX pair and the TX drops from the SAI at storm start and restore.
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 struct PfcWdHwStats
 {
     uint64_t txPkt;

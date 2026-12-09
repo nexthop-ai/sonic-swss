@@ -95,6 +95,10 @@ tests_SOURCES = aclorch_ut.cpp \
                 flexcounter_ut.cpp \
                 pfcwdhw_counters_ut.cpp \
                 pfcwd_counters_ut.cpp \
+<<<<<<< HEAD
+=======
+                pfcwd_lossy_counters_ut.cpp \
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
                 pfcwd_history_ut.cpp \
                 portphyattr_ut.cpp \
 		portphyserdesattr_ut.cpp \

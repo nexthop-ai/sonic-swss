@@ -1,3 +1,10 @@
+<<<<<<< HEAD
+=======
+/*
+ * Copyright 2026 Nexthop Systems Inc. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 #include "ut_helper.h"
 #include "mock_orchagent_main.h"
 #include "mock_orch_test.h"
@@ -31,6 +38,7 @@ namespace pfcwd_history_test
     const regex kEpochUs("^[0-9]{16}$");
 
     // Fixed hardware samples, so a test can see which traffic a restore recorded.
+<<<<<<< HEAD
     // Queue (TX) and PG (RX) stats come from SAI, so both gets are hooked.
     PfcWdHwStats _ut_sample = {0, 0, 0, 0};
 
@@ -80,6 +88,25 @@ namespace pfcwd_history_test
         sai_buffer_api = pold_sai_buffer_api;
         _ut_sample = {0, 0, 0, 0};
     }
+=======
+    class FakeCounterHandler : public PfcWdActionHandler
+    {
+    public:
+        FakeCounterHandler(sai_object_id_t port, sai_object_id_t queue, uint8_t queueId,
+                           shared_ptr<swss::Table> countersTable)
+            : PfcWdActionHandler(port, queue, queueId, countersTable)
+        {
+        }
+
+        PfcWdHwStats sample = {0, 0, 0, 0};
+
+        bool getHwCounters(PfcWdHwStats& counters, const vector<FieldValueTuple>&) override
+        {
+            counters = sample;
+            return true;
+        }
+    };
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 
     using SwOrch = PfcWdSwOrch<PfcWdDlrHandler, PfcWdActionHandler>;
 
@@ -131,7 +158,16 @@ namespace pfcwd_history_test
         {
             vector<string> tables = { CFG_PFC_WD_TABLE_NAME };
             static const vector<sai_port_stat_t> portStatIds = {};
+<<<<<<< HEAD
             return new PfcWdHwOrch(m_config_db.get(), tables, portStatIds);
+=======
+            static const vector<sai_queue_stat_t> queueStatIds = {
+                SAI_QUEUE_STAT_PACKETS,
+                SAI_QUEUE_STAT_DROPPED_PACKETS
+            };
+            static const vector<sai_queue_attr_t> queueAttrIds = {};
+            return new PfcWdHwOrch(m_config_db.get(), tables, portStatIds, queueStatIds, queueAttrIds);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
         }
 
         SwOrch *newSwOrch()
@@ -413,8 +449,16 @@ namespace pfcwd_history_test
         PfcWdBaseOrch::updateQueueStats(m_counters_table, queueKey(), zeroStats());
         PfcWdHwStats sample = {100, 10, 200, 20};
         PfcWdHwStats baseline = {0, 0, 0, 0};
+<<<<<<< HEAD
         PfcWdBaseOrch::beginStormCounters(m_counters_table, queueKey(), sample, baseline);
         PfcWdBaseOrch::accumulateStormCounters(m_counters_table, queueKey(), sample, baseline, false);
+=======
+        vector<FieldValueTuple> queueFvs;
+        m_counters_table->get(queueKey(), queueFvs);
+        PfcWdBaseOrch::beginStormCounters(m_counters_table, queueKey(), sample, baseline, queueFvs);
+        m_counters_table->get(queueKey(), queueFvs);
+        PfcWdBaseOrch::accumulateStormCounters(m_counters_table, queueKey(), sample, baseline, false, queueFvs);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 
         vector<string> h, s;
         m_history->getKeys(h);
@@ -428,6 +472,10 @@ namespace pfcwd_history_test
         detect();
         m_orch->interruptStorm(kAlias, kIdx);
         EXPECT_TRUE(regex_match(get(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)), kEpochUs));
+<<<<<<< HEAD
+=======
+        EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_INTERRUPTED);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 
         const string interrupted = get(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED));
         m_orch->interruptStorm(kAlias, kIdx);
@@ -445,6 +493,10 @@ namespace pfcwd_history_test
         m_orch->interruptStorm(kAlias, kIdx);
 
         EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+<<<<<<< HEAD
+=======
+        EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_RESTORED);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
     }
 
     TEST_F(PfcWdHistoryTest, Clear_RemovesOnlyThatPort)
@@ -552,6 +604,7 @@ namespace pfcwd_history_test
         EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_DETECTED);
     }
 
+<<<<<<< HEAD
     // The hardware watchdog closes a storm left open across a warm restart,
     // since its RECOVERED may have been lost; the next detection is a new storm.
     TEST_F(PfcWdHistoryTest, WarmStartQueueInit_InterruptsRetainedStorm)
@@ -565,6 +618,68 @@ namespace pfcwd_history_test
         Port port;
         ASSERT_TRUE(gPortsOrch->getPort(kAlias, port));
         m_orch->initializeQueueStats(port, {kIdx});
+=======
+    // Deadlock recovery state of the queues, as the hardware watchdog reads it
+    // when it starts on a port after a warm restart.
+    set<sai_object_id_t> recoveringQueues;
+    sai_queue_api_t *origQueueApi = nullptr;
+    sai_queue_api_t recoveryQueueApi;
+
+    sai_status_t recoveryGetQueueAttribute(sai_object_id_t queueId, uint32_t attrCount, sai_attribute_t *attrList)
+    {
+        if (attrCount == 1 && attrList[0].id == SAI_QUEUE_ATTR_PFC_DLR_STATUS)
+        {
+            attrList[0].value.booldata = recoveringQueues.count(queueId) != 0;
+            return SAI_STATUS_SUCCESS;
+        }
+        return origQueueApi->get_queue_attribute(queueId, attrCount, attrList);
+    }
+
+    class PfcWdWarmStartAdoptTest : public PfcWdHistoryTest
+    {
+    protected:
+        Port m_port;
+
+        void SetUp() override
+        {
+            PfcWdHistoryTest::SetUp();
+            ASSERT_TRUE(gPortsOrch->getPort(kAlias, m_port));
+            recoveringQueues.clear();
+            origQueueApi = sai_queue_api;
+            recoveryQueueApi = *sai_queue_api;
+            recoveryQueueApi.get_queue_attribute = recoveryGetQueueAttribute;
+            sai_queue_api = &recoveryQueueApi;
+        }
+
+        void TearDown() override
+        {
+            sai_queue_api = origQueueApi;
+            m_counters_table->del(sai_serialize_object_id(m_port.m_queue_ids[kIdx]));
+            PfcWdHistoryTest::TearDown();
+        }
+
+        // A storm is open in the history when orchagent warm restarts and
+        // starts the watchdog on the port again.
+        void warmRestartWithOpenStorm(bool dlrStateReadable)
+        {
+            detect();
+            delete m_orch;
+            WarmStart::getInstance().m_enabled = true;
+            m_orch = newOrch();
+            m_orch->m_dlrStateReadable = dlrStateReadable;
+            ASSERT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+
+            m_orch->initializeQueueStats(m_port, {kIdx});
+            m_orch->adoptStormsInProgress(m_port, {kIdx});
+        }
+    };
+
+    // A storm the history shows open on a queue no longer in recovery ended while
+    // orchagent was down; it is closed, and the next detection is a new storm.
+    TEST_F(PfcWdWarmStartAdoptTest, QueueOutOfRecovery_InterruptsRetainedStorm)
+    {
+        warmRestartWithOpenStorm(true);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
         EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
 
         detect();
@@ -575,7 +690,36 @@ namespace pfcwd_history_test
         restore();
         EXPECT_TRUE(has(sf(2, PFC_WD_STORM_HISTORY_RESTORED)));
         EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_RESTORED)));
+<<<<<<< HEAD
         m_counters_table->del(sai_serialize_object_id(port.m_queue_ids[kIdx]));
+=======
+    }
+
+    // A queue still in recovery carries its storm on: the record stays open and
+    // the RECOVERED that ends it closes it.
+    TEST_F(PfcWdWarmStartAdoptTest, QueueStillInRecovery_KeepsStormOpen)
+    {
+        recoveringQueues.insert(m_port.m_queue_ids[kIdx]);
+        warmRestartWithOpenStorm(true);
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_EQ(get(PFC_WD_STORM_HISTORY_LAST_STORM), "1");
+
+        restore();
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_RESTORED)));
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+    }
+
+    // Without a readable recovery state the storm cannot be seen to continue, so
+    // it is closed rather than left to swallow the next detection.
+    TEST_F(PfcWdWarmStartAdoptTest, RecoveryStateUnreadable_InterruptsRetainedStorm)
+    {
+        recoveringQueues.insert(m_port.m_queue_ids[kIdx]);
+        warmRestartWithOpenStorm(false);
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+
+        detect();
+        EXPECT_EQ(get(PFC_WD_STORM_HISTORY_LAST_STORM), "2");
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
     }
 
     TEST_F(PfcWdHistoryTest, DeleteEntry_ClearsPortStorms)
@@ -765,6 +909,7 @@ namespace pfcwd_history_test
     // The restore record carries the storm's committed traffic.
     TEST_F(PfcWdSwHistoryTest, RestoreRecordsCommittedTraffic)
     {
+<<<<<<< HEAD
         Port port;
         ASSERT_TRUE(gPortsOrch->getPort(kAlias, port));
         const sai_object_id_t queue = port.m_queue_ids[kIdx];
@@ -784,12 +929,26 @@ namespace pfcwd_history_test
 
         ASSERT_TRUE(m_sw->startWdActionOnQueue("restore", queue));
         _unhook_sai_stats();
+=======
+        PfcWdBaseOrch::updateQueueStats(m_counters_table, queueKey(), zeroStats());
+        m_sw->report_pfc_storm(kQueue, kPort, kIdx, kAlias);
+        auto handler = make_shared<FakeCounterHandler>(kPort, kQueue, kIdx, m_counters_table);
+        handler->sample = {100, 10, 200, 20};
+        handler->initCounters();
+        handler->sample = {1300, 1210, 1180, 1000};
+        entry().handler = handler;
+
+        ASSERT_TRUE(m_sw->startWdActionOnQueue("restore", kQueue));
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 
         EXPECT_EQ(get(sf(1, PFC_WD_STORM_HISTORY_TX_PACKETS)), "1200");
         EXPECT_EQ(get(sf(1, PFC_WD_STORM_HISTORY_TX_DROPPED)), "1200");
         EXPECT_EQ(get(sf(1, PFC_WD_STORM_HISTORY_RX_PACKETS)), "980");
         EXPECT_EQ(get(sf(1, PFC_WD_STORM_HISTORY_RX_DROPPED)), "980");
+<<<<<<< HEAD
         m_counters_table->del(queueStr);
+=======
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
     }
 
     // After a warm restart the open storm is replayed with no handler in place.
@@ -814,7 +973,11 @@ namespace pfcwd_history_test
         m_sw->disableBigRedSwitchMode();
         EXPECT_EQ(get(PFC_WD_STORM_HISTORY_LAST_STORM), "1");
         EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_RESTORED)));
+<<<<<<< HEAD
         EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_DETECTED);
+=======
+        EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_INTERRUPTED);
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
         vector<string> keys;
         m_history->getKeys(keys);
         EXPECT_EQ(keys, vector<string>{kKey});
@@ -836,4 +999,92 @@ namespace pfcwd_history_test
         EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_RESTORED)));
         m_counters_table->del(sai_serialize_object_id(queue));
     }
+<<<<<<< HEAD
+=======
+
+    // After a swss warm restart the software watchdog replays only the storms
+    // with an INSTORM marker, and only while counter polling is enabled. A
+    // storm the history still shows open that is not replayed has ended.
+    class PfcWdSwWarmStartTest : public PfcWdSwHistoryTest
+    {
+    protected:
+        // The mock keys DBConnector writes by full redis key and Table reads by
+        // table name, so seed INSTORM the way bake() reads it: through the Table.
+        void setInstorm(bool present)
+        {
+            if (present)
+            {
+                m_sw->m_applTable->hset(kAlias, to_string(kIdx), "storm");
+            }
+            else
+            {
+                m_sw->m_applTable->del(kAlias);
+            }
+        }
+
+        // FlexCounterOrch sets the polling flag from its doTask(), which runs
+        // after every bake(), so bake() always sees the default.
+        void warmRestart()
+        {
+            delete m_sw;
+            WarmStart::getInstance().m_enabled = true;
+            m_sw = newSwOrch();
+            m_sw->bake();
+        }
+
+        void TearDown() override
+        {
+            setInstorm(false);
+            PfcWdSwHistoryTest::TearDown();
+        }
+    };
+
+    TEST_F(PfcWdSwWarmStartTest, StormWithoutInstorm_IsInterrupted)
+    {
+        ASSERT_TRUE(m_sw->startWdActionOnQueue("storm", kQueue));
+        setInstorm(false);
+
+        warmRestart();
+
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_INTERRUPTED);
+    }
+
+    TEST_F(PfcWdSwWarmStartTest, StormWithInstorm_StaysOpen)
+    {
+        ASSERT_TRUE(m_sw->startWdActionOnQueue("storm", kQueue));
+        setInstorm(true);
+
+        warmRestart();
+
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_DETECTED);
+    }
+
+    TEST_F(PfcWdSwWarmStartTest, PollingDisabled_ReplayInterruptsInstormStorm)
+    {
+        ASSERT_TRUE(m_sw->startWdActionOnQueue("storm", kQueue));
+        setInstorm(true);
+
+        warmRestart();
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+
+        // Polling was disabled before the replay ran.
+        m_sw->m_pollingEnabled = false;
+        static_cast<Orch *>(m_sw)->doTask();
+
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_EQ(state(PFC_WD_QUEUE_STATE_STATUS), PFC_WD_QUEUE_STATE_STATUS_INTERRUPTED);
+    }
+
+    TEST_F(PfcWdSwWarmStartTest, RestoredStorm_IsNotInterrupted)
+    {
+        ASSERT_TRUE(m_sw->startWdActionOnQueue("storm", kQueue));
+        ASSERT_TRUE(m_sw->startWdActionOnQueue("restore", kQueue));
+
+        warmRestart();
+
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+    }
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
 }

@@ -579,6 +579,15 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
                 }
 
                 SWSS_LOG_INFO("Port %s queue %s in status %s ", key.c_str(), q.c_str(), status.c_str());
+<<<<<<< HEAD
+=======
+                if (!m_pollingEnabled)
+                {
+                    // The storm is ignored below, so no mitigation follows.
+                    m_applDb->hdel(m_applTable->getTableName() + m_applTable->getTableNameSeparator() + key, q);
+                    this->interruptStorm(key, static_cast<uint8_t>(qIdx));
+                }
+>>>>>>> da648c5c (NOS-19710: [pfcwd] Record PFC storm history in STATE_DB (#1677))
                 if (!startWdActionOnQueue(PFC_WD_IN_STORM, port.m_queue_ids[qIdx]))
                 {
                     SWSS_LOG_ERROR("Failed to start PFC watchdog %s action on port %s queue %d", PFC_WD_IN_STORM, key.c_str(), qIdx);
@@ -690,6 +699,11 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::startWdActionOnQueue(const string
     catch (const std::exception &e)
     {
         SWSS_LOG_ERROR("PFC watchdog %s action failed on queue 0x%" PRIx64 ": %s", event.c_str(), queueId, e.what());
+        if (event == PFC_WD_IN_STORM)
+        {
+            // The storm is already recorded and nothing will restore it.
+            this->interruptStorm(entry->second.portAlias, entry->second.index);
+        }
         return false;
     }
 }
@@ -848,6 +862,26 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::bake()
     }
 
     Orch::bake();
+
+    // Only INSTORM queues are replayed, so any other storm the history still
+    // shows open ended with the old run. The replay itself interrupts an
+    // INSTORM storm it drops because polling is disabled.
+    std::set<std::string> replayed;
+    vector<string> ports;
+    m_applTable->getKeys(ports);
+    for (const auto &port : ports)
+    {
+        vector<FieldValueTuple> fvs;
+        m_applTable->get(port, fvs);
+        for (const auto &fv : fvs)
+        {
+            if (fvValue(fv) == PFC_WD_IN_STORM)
+            {
+                replayed.insert(port + "|" + fvField(fv));
+            }
+        }
+    }
+    this->interruptStormsExcept(replayed);
 
     Consumer *consumer = dynamic_cast<Consumer *>(this->getExecutor(APP_PFC_WD_TABLE_NAME));
     if (consumer == NULL)
