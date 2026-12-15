@@ -509,6 +509,9 @@ private:
     sai_status_t getPortSupportedFecModes(PortSupportedFecModes &supported_fecmodes, sai_object_id_t port_id);
     void initPortSupportedFecModes(const std::string& alias, sai_object_id_t port_id);
     task_process_status setPortSpeed(Port &port, sai_uint32_t speed);
+    task_process_status setPortFecConfig(Port &p, const PortConfig &pCfg, bool plannedDown);
+    bool shouldSetFecBeforeSpeed(const Port &port, const PortConfig &pCfg);
+    size_t getPortLaneCount(const Port &port) const;
     bool getPortSpeed(sai_object_id_t id, sai_uint32_t &speed);
     bool setGearboxPortsAttr(const Port &port, sai_port_attr_t id, void *value, bool override_fec=true);
     bool setGearboxPortAttr(const Port &port, dest_port_type_t port_type, sai_port_attr_t id, void *value, bool override_fec);

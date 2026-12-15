@@ -3566,6 +3566,152 @@ task_process_status PortsOrch::setPortSpeed(Port &port, sai_uint32_t speed)
     return task_success;
 }
 
+<<<<<<< HEAD
+=======
+/* A warm restore replays the port config in INIT_VIEW, and syncd applies only the
+ * net change at APPLY_VIEW, so a bounce never reaches the ASIC. It would only
+ * pulse host_tx_ready, which makes xcvrd turn the optics off. The gearbox switch
+ * has no INIT_VIEW, so a gearbox port still bounces. */
+bool PortsOrch::isAdminBounceNeeded(const Port &port) const
+{
+    if (!port.m_admin_state_up)
+    {
+        return false;
+    }
+
+    return !m_isWarmRestoreStage ||
+           (m_gearboxEnabled && m_gearboxPortListLaneMap.count(port.m_port_id) != 0);
+}
+
+size_t PortsOrch::getPortLaneCount(const Port &port) const
+{
+    for (const auto &it : m_portListLaneMap)
+    {
+        if (it.second == port.m_port_id)
+        {
+            return it.first.size();
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Whether a SET that changes both speed and FEC must turn FEC off before the
+ * speed change. RS-FEC needs a lane of 25G or more, so a port dropping below
+ * 25G per lane with RS-FEC still on is rejected by SAI (e.g. 25G RS -> 10G).
+ * Turning FEC off first is valid at the old speed as long as it is NRZ (below
+ * 50G per lane; PAM4 needs RS-FEC). Any other change keeps the speed first.
+ *
+ * The FEC on the port is unknown until portsorch has set it explicitly: the SDK
+ * default (often RS-FEC) is not read back, and FEC "auto" leaves it to autoneg.
+ */
+bool PortsOrch::shouldSetFecBeforeSpeed(const Port &port, const PortConfig &pCfg)
+{
+    const uint32_t minRsFecLaneSpeed = 25000;
+    const uint32_t minPam4LaneSpeed = 50000;
+
+    if (!pCfg.speed.is_set || !pCfg.fec.is_set || !pCfg.fec.override_fec ||
+        pCfg.fec.value != SAI_PORT_FEC_MODE_NONE)
+    {
+        return false;
+    }
+
+    if (port.m_speed == 0 || port.m_speed == pCfg.speed.value)
+    {
+        return false;
+    }
+
+    const bool fecKnown = port.m_fec_cfg && port.m_override_fec;
+    if (fecKnown && port.m_fec_mode != SAI_PORT_FEC_MODE_RS)
+    {
+        return false;
+    }
+
+    const auto lanes = static_cast<uint32_t>(getPortLaneCount(port));
+    if (lanes == 0 ||
+        port.m_speed / lanes >= minPam4LaneSpeed ||
+        pCfg.speed.value / lanes >= minRsFecLaneSpeed)
+    {
+        return false;
+    }
+
+    /* Either would drop the task; do not apply half of it ahead of the other */
+    return isSpeedSupported(port.m_alias, port.m_port_id, pCfg.speed.value) &&
+        isFecModeSupported(port, pCfg.fec.value);
+}
+
+task_process_status PortsOrch::setPortFecConfig(Port &p, const PortConfig &pCfg, bool plannedDown)
+{
+    /* reset fec mode upon mode change */
+    if (!p.m_fec_cfg || p.m_fec_mode != pCfg.fec.value || p.m_override_fec != pCfg.fec.override_fec)
+    {
+        if (!pCfg.fec.override_fec && !fec_override_sup)
+        {
+            SWSS_LOG_ERROR("Auto FEC mode is not supported");
+            return task_failed;
+        }
+        if (!isFecModeSupported(p, pCfg.fec.value))
+        {
+            SWSS_LOG_ERROR(
+                "Unsupported port %s FEC mode %s",
+                p.m_alias.c_str(), m_portHlpr.getFecStr(pCfg).c_str()
+            );
+            // FEC mode is not supported, don't retry
+            return task_failed;
+        }
+
+        if (!pCfg.fec.override_fec && !p.m_autoneg)
+        {
+            SWSS_LOG_NOTICE("Autoneg must be enabled for port fec mode auto to work");
+        }
+
+        if (isAdminBounceNeeded(p))
+        {
+            /* Bring port down before applying fec mode*/
+            if (!setPortAdminStatus(p, false, plannedDown))
+            {
+                SWSS_LOG_ERROR(
+                    "Failed to set port %s admin status DOWN to set fec mode",
+                    p.m_alias.c_str()
+                );
+                return task_need_retry;
+            }
+
+            p.m_admin_state_up = false;
+            m_portList[p.m_alias] = p;
+        }
+        drainGearboxAdmin(p.m_alias);
+
+        if (!setPortFec(p, pCfg.fec.value, pCfg.fec.override_fec))
+        {
+            SWSS_LOG_ERROR(
+                "Failed to set port %s FEC mode %s",
+                p.m_alias.c_str(), m_portHlpr.getFecStr(pCfg).c_str()
+            );
+            return task_need_retry;
+        }
+
+        p.m_fec_mode = pCfg.fec.value;
+        p.m_override_fec = pCfg.fec.override_fec;
+        p.m_fec_cfg = true;
+        m_portList[p.m_alias] = p;
+
+        SWSS_LOG_NOTICE(
+            "Set port %s FEC mode to %s",
+            p.m_alias.c_str(), m_portHlpr.getFecStr(pCfg).c_str()
+        );
+    }
+    else
+    {
+        auto fec = pCfg.fec.value;
+        setGearboxPortsAttr(p, SAI_PORT_ATTR_FEC_MODE, &fec, pCfg.fec.override_fec);
+    }
+
+    return task_success;
+}
+
+>>>>>>> da895528 (NOS-3308: [portsorch] Turn FEC off before a speed change it blocks (#2179))
 bool PortsOrch::getPortSpeed(sai_object_id_t id, sai_uint32_t &speed)
 {
     SWSS_LOG_ENTER();
@@ -5169,6 +5315,32 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     SWSS_LOG_NOTICE("Set port %s link event damping config successfully", p.m_alias.c_str());
                 }
 
+                /* Speed and FEC are separate SAI sets, so changing both passes through an
+                 * intermediate state. Turn FEC off first when RS-FEC would be invalid at
+                 * the new speed, e.g. 25G RS-FEC -> 10G no FEC.
+                 */
+                const bool fecBeforeSpeed = shouldSetFecBeforeSpeed(p, pCfg);
+                if (fecBeforeSpeed)
+                {
+                    SWSS_LOG_NOTICE(
+                        "Setting port %s FEC mode %s before speed %u",
+                        p.m_alias.c_str(), m_portHlpr.getFecStr(pCfg).c_str(), pCfg.speed.value
+                    );
+                    auto status = setPortFecConfig(p, pCfg, plannedDown);
+                    if (status != task_success)
+                    {
+                        if (status == task_need_retry)
+                        {
+                            it++;
+                        }
+                        else
+                        {
+                            it = taskMap.erase(it);
+                        }
+                        continue;
+                    }
+                }
+
                 if (pCfg.speed.is_set)
                 {
                     if (p.m_speed != pCfg.speed.value)
@@ -5462,13 +5634,14 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (pCfg.fec.is_set)
+                if (pCfg.fec.is_set && !fecBeforeSpeed)
                 {
-                    /* reset fec mode upon mode change */
-                    if (!p.m_fec_cfg || p.m_fec_mode != pCfg.fec.value || p.m_override_fec != pCfg.fec.override_fec)
+                    auto status = setPortFecConfig(p, pCfg, plannedDown);
+                    if (status != task_success)
                     {
-                        if (!pCfg.fec.override_fec && !fec_override_sup)
+                        if (status == task_need_retry)
                         {
+<<<<<<< HEAD
                             SWSS_LOG_ERROR("Auto FEC mode is not supported");
                             it = taskMap.erase(it);
                             continue;
@@ -5512,23 +5685,15 @@ void PortsOrch::doPortTask(Consumer &consumer)
                                 "Failed to set port %s FEC mode %s",
                                 p.m_alias.c_str(), m_portHlpr.getFecStr(pCfg).c_str()
                             );
+=======
+>>>>>>> da895528 (NOS-3308: [portsorch] Turn FEC off before a speed change it blocks (#2179))
                             it++;
-                            continue;
                         }
-
-                        p.m_fec_mode = pCfg.fec.value;
-                        p.m_override_fec = pCfg.fec.override_fec;
-                        p.m_fec_cfg = true;
-                        m_portList[p.m_alias] = p;
-
-                        SWSS_LOG_NOTICE(
-                            "Set port %s FEC mode to %s",
-                            p.m_alias.c_str(), m_portHlpr.getFecStr(pCfg).c_str()
-                        );
-                    }
-                    else
-                    {
-                        setGearboxPortsAttr(p, SAI_PORT_ATTR_FEC_MODE, &pCfg.fec.value, pCfg.fec.override_fec);
+                        else
+                        {
+                            it = taskMap.erase(it);
+                        }
+                        continue;
                     }
                 }
 

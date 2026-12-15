@@ -80,6 +80,11 @@ namespace portsorch_test
     bool set_autoneg_fail = false;
     uint32_t _sai_set_port_tpid_count;
     int32_t _sai_port_fec_mode;
+    // SAI_PORT_ATTR_SPEED and SAI_PORT_ATTR_FEC_MODE sets, in the order they were made
+    vector<sai_attr_id_t> _sai_port_speed_fec_sets;
+    // Reject a speed below this while RS-FEC is programmed, as the BCM SAI does
+    // below 25G per lane; 0 accepts any speed
+    uint32_t mock_rs_fec_min_speed = 0;
     vector<sai_port_fec_mode_t> mock_port_fec_modes = {SAI_PORT_FEC_MODE_RS, SAI_PORT_FEC_MODE_FC};
 
     // Serdes test stubs
@@ -237,6 +242,15 @@ namespace portsorch_test
         {
             _sai_set_port_fec_count++;
             _sai_port_fec_mode = attr[0].value.s32;
+            _sai_port_speed_fec_sets.push_back(attr[0].id);
+        }
+        else if (attr[0].id == SAI_PORT_ATTR_SPEED)
+        {
+            _sai_port_speed_fec_sets.push_back(attr[0].id);
+            if (attr[0].value.u32 < mock_rs_fec_min_speed && _sai_port_fec_mode == SAI_PORT_FEC_MODE_RS)
+            {
+                return SAI_STATUS_FAILURE;
+            }
         }
         else if (attr[0].id == SAI_PORT_ATTR_AUTO_NEG_MODE)
         {
@@ -3796,6 +3810,150 @@ namespace portsorch_test
 
         mock_port_fec_modes = old_mock_port_fec_modes;
         _unhook_sai_port_api();
+    }
+
+    /*
+     * Speed and FEC changed in one SET: the order of the two SAI sets must not pass
+     * through a speed and FEC pair the port cannot run, such as 10G with RS-FEC.
+     */
+    struct PortSpeedFecOrderTest : public PortsOrchTest
+    {
+        const std::string alias = "Ethernet0";
+        uint32_t lanes = 0;
+        vector<sai_port_fec_mode_t> saved_fec_modes;
+        bool saved_not_support_fetching_fec = false;
+
+        void SetUp() override
+        {
+            PortsOrchTest::SetUp();
+
+            saved_fec_modes = mock_port_fec_modes;
+            saved_not_support_fetching_fec = not_support_fetching_fec;
+            mock_port_fec_modes = { SAI_PORT_FEC_MODE_NONE, SAI_PORT_FEC_MODE_RS, SAI_PORT_FEC_MODE_FC };
+            not_support_fetching_fec = false;
+            _hook_sai_port_api();
+
+            Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto ports = ut_helper::getInitialSaiPorts();
+            for (const auto &it : ports)
+            {
+                portTable.set(it.first, it.second);
+            }
+            portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+            gPortsOrch->addExistingData(&portTable);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+
+            for (const auto &fv : ports[alias])
+            {
+                if (fvField(fv) == "lanes")
+                {
+                    lanes = static_cast<uint32_t>(tokenize(fvValue(fv), ',').size());
+                }
+            }
+            ASSERT_GT(lanes, 0u);
+
+            // The ASIC starts with RS-FEC (the SDK default), which portsorch does not read back
+            _sai_port_fec_mode = SAI_PORT_FEC_MODE_RS;
+            mock_rs_fec_min_speed = 25000 * lanes;
+        }
+
+        void TearDown() override
+        {
+            mock_rs_fec_min_speed = 0;
+            _unhook_sai_port_api();
+            mock_port_fec_modes = saved_fec_modes;
+            not_support_fetching_fec = saved_not_support_fetching_fec;
+            PortsOrchTest::TearDown();
+        }
+
+        // Apply one SET and return the SPEED/FEC sets it made, in order
+        vector<sai_attr_id_t> setPort(const vector<FieldValueTuple> &fvs)
+        {
+            _sai_port_speed_fec_sets.clear();
+
+            std::deque<KeyOpFieldsValuesTuple> entries = { { alias, SET_COMMAND, fvs } };
+            auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+
+            vector<string> ts;
+            gPortsOrch->dumpPendingTasks(ts);
+            EXPECT_TRUE(ts.empty());
+
+            return _sai_port_speed_fec_sets;
+        }
+
+        // Port speed for a per-lane rate, as a CONFIG_DB/APPL_DB value
+        string speed(uint32_t laneSpeed) const
+        {
+            return to_string(laneSpeed * lanes);
+        }
+
+        void expectPort(uint32_t laneSpeed, sai_port_fec_mode_t fec)
+        {
+            Port p;
+            ASSERT_TRUE(gPortsOrch->getPort(alias, p));
+            EXPECT_EQ(p.m_speed, laneSpeed * lanes);
+            EXPECT_EQ(p.m_fec_mode, fec);
+        }
+    };
+
+    TEST_F(PortSpeedFecOrderTest, SpeedDownSetsFecFirst)
+    {
+        // 25G RS-FEC -> 10G no FEC: speed first would ask for 10G with RS-FEC
+        setPort({ { "speed", speed(25000) }, { "fec", "rs" } });
+        expectPort(25000, SAI_PORT_FEC_MODE_RS);
+
+        auto sets = setPort({ { "speed", speed(10000) }, { "fec", "none" } });
+        EXPECT_EQ(sets, (vector<sai_attr_id_t>{ SAI_PORT_ATTR_FEC_MODE, SAI_PORT_ATTR_SPEED }));
+        expectPort(10000, SAI_PORT_FEC_MODE_NONE);
+    }
+
+    TEST_F(PortSpeedFecOrderTest, SpeedUpSetsFecLast)
+    {
+        // 10G no FEC -> 25G RS-FEC: turning RS-FEC on first would ask for 10G with RS-FEC
+        setPort({ { "speed", speed(10000) }, { "fec", "none" } });
+        expectPort(10000, SAI_PORT_FEC_MODE_NONE);
+
+        auto sets = setPort({ { "speed", speed(25000) }, { "fec", "rs" } });
+        EXPECT_EQ(sets, (vector<sai_attr_id_t>{ SAI_PORT_ATTR_SPEED, SAI_PORT_ATTR_FEC_MODE }));
+        expectPort(25000, SAI_PORT_FEC_MODE_RS);
+    }
+
+    TEST_F(PortSpeedFecOrderTest, Pam4SpeedDownSetsSpeedFirst)
+    {
+        // 50G/lane RS-FEC -> 25G/lane no FEC: a PAM4 lane cannot run without RS-FEC,
+        // while a 25G lane still can
+        setPort({ { "speed", speed(50000) }, { "fec", "rs" } });
+        expectPort(50000, SAI_PORT_FEC_MODE_RS);
+
+        auto sets = setPort({ { "speed", speed(25000) }, { "fec", "none" } });
+        EXPECT_EQ(sets, (vector<sai_attr_id_t>{ SAI_PORT_ATTR_SPEED, SAI_PORT_ATTR_FEC_MODE }));
+        expectPort(25000, SAI_PORT_FEC_MODE_NONE);
+    }
+
+    TEST_F(PortSpeedFecOrderTest, UnknownFecSetsFecFirst)
+    {
+        // FEC never set by portsorch, as at boot: the SDK default RS-FEC is still on
+        setPort({ { "speed", speed(25000) } });
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort(alias, p));
+        ASSERT_FALSE(p.m_fec_cfg);
+
+        auto sets = setPort({ { "speed", speed(10000) }, { "fec", "none" } });
+        EXPECT_EQ(sets, (vector<sai_attr_id_t>{ SAI_PORT_ATTR_FEC_MODE, SAI_PORT_ATTR_SPEED }));
+        expectPort(10000, SAI_PORT_FEC_MODE_NONE);
+    }
+
+    TEST_F(PortSpeedFecOrderTest, KnownNonRsFecSetsSpeedFirst)
+    {
+        // 25G FC-FEC -> 10G no FEC: FC is valid at 10G, so the old order holds
+        setPort({ { "speed", speed(25000) }, { "fec", "fc" } });
+        expectPort(25000, SAI_PORT_FEC_MODE_FC);
+
+        auto sets = setPort({ { "speed", speed(10000) }, { "fec", "none" } });
+        EXPECT_EQ(sets, (vector<sai_attr_id_t>{ SAI_PORT_ATTR_SPEED, SAI_PORT_ATTR_FEC_MODE }));
+        expectPort(10000, SAI_PORT_FEC_MODE_NONE);
     }
 
     /*
