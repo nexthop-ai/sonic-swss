@@ -477,6 +477,10 @@ void SwitchOrch::doCfgSensorsTableTask(Consumer &consumer)
                         m_sensorsPollerTimer->start();
                         m_sensorsPollerEnabled = true;
                     }
+                    else if (fvValue(fvt) == "enable" && m_sensorsPollerEnabled)
+                    {
+                        SWSS_LOG_INFO("ASIC sensors : poller already enabled");
+                    }
                     else if (fvValue(fvt) == "disable")
                     {
                         m_sensorsPollerEnabled = false;
