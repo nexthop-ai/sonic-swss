@@ -128,3 +128,13 @@ std::shared_ptr<SaiSpyFunctor<n, objtype, sai_status_t, uint32_t, const sai_obje
 
     return std::make_shared<SaiSpyGetAttrFunctor>(fn_ptr);
 }
+
+// set bulk entry attribute
+template <int n, int objtype>
+std::shared_ptr<SaiSpyFunctor<n, objtype, sai_status_t, uint32_t, const sai_object_id_t*, const sai_attribute_t*, sai_bulk_op_error_mode_t, sai_status_t*>>
+    SpyOn(sai_status_t (**fn_ptr)(uint32_t, const sai_object_id_t*, const sai_attribute_t*, sai_bulk_op_error_mode_t, sai_status_t*))
+{
+    using SaiSpyBulkSetAttrFunctor = SaiSpyFunctor<n, objtype, sai_status_t, uint32_t, const sai_object_id_t*, const sai_attribute_t*, sai_bulk_op_error_mode_t, sai_status_t*>;
+
+    return std::make_shared<SaiSpyBulkSetAttrFunctor>(fn_ptr);
+}

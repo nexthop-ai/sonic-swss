@@ -10,6 +10,7 @@
 #include "mock_table.h"
 #include "notifier.h"
 #include "mock_sai_bridge.h"
+#include "mock_sai_capability_wrap.h"
 #define private public
 #include "pfcactionhandler.h"
 #include "switchorch.h"
@@ -4647,6 +4648,296 @@ namespace portsorch_test
         ASSERT_EQ(port.m_queue_ids.size(), 0);
     }
 
+<<<<<<< HEAD
+=======
+    using FlowControlModes = std::map<sai_object_id_t, int32_t>;
+    using FlowControlRead = std::function<sai_status_t(sai_object_id_t, int32_t &)>;
+
+    /* Answers GLOBAL_FLOW_CONTROL_MODE bulk gets from readMode and records them;
+     * other bulk gets go to the SAI. */
+    static auto spyFlowControlGets(FlowControlModes &gets, FlowControlRead readMode)
+    {
+        auto spy = SpyOn<SAI_API_PORT, SAI_OBJECT_TYPE_PORT>(&sai_port_api->get_ports_attribute);
+        auto original = spy->original_fn;
+        spy->callFake([&gets, readMode, original](
+                    uint32_t object_count,
+                    const sai_object_id_t *object_id,
+                    const uint32_t *attr_count,
+                    sai_attribute_t **attr_list,
+                    sai_bulk_op_error_mode_t mode,
+                    sai_status_t *object_statuses) -> sai_status_t
+            {
+                if (object_count == 0 || attr_list[0][0].id != SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE)
+                {
+                    return original(object_count, object_id, attr_count, attr_list, mode, object_statuses);
+                }
+                sai_status_t overall = SAI_STATUS_SUCCESS;
+                for (uint32_t i = 0; i < object_count; i++)
+                {
+                    int32_t value = SAI_PORT_FLOW_CONTROL_MODE_DISABLE;
+                    object_statuses[i] = readMode(object_id[i], value);
+                    attr_list[i][0].value.s32 = value;
+                    gets[object_id[i]] = value;
+                    if (object_statuses[i] != SAI_STATUS_SUCCESS)
+                    {
+                        overall = SAI_STATUS_FAILURE;
+                    }
+                }
+                return overall;
+            }
+        );
+        return spy;
+    }
+
+    /* Records GLOBAL_FLOW_CONTROL_MODE bulk sets; other bulk sets go to the SAI. */
+    static auto spyFlowControlSets(
+        FlowControlModes &sets,
+        std::function<sai_status_t(sai_object_id_t)> entryStatus = nullptr,
+        sai_status_t overallStatus = SAI_STATUS_SUCCESS)
+    {
+        auto spy = SpyOn<SAI_API_PORT, SAI_OBJECT_TYPE_PORT>(&sai_port_api->set_ports_attribute);
+        auto original = spy->original_fn;
+        spy->callFake([&sets, entryStatus, overallStatus, original](
+                    uint32_t object_count,
+                    const sai_object_id_t *object_id,
+                    const sai_attribute_t *attr_list,
+                    sai_bulk_op_error_mode_t mode,
+                    sai_status_t *object_statuses) -> sai_status_t
+            {
+                if (object_count == 0 || attr_list[0].id != SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE)
+                {
+                    return original(object_count, object_id, attr_list, mode, object_statuses);
+                }
+                for (uint32_t i = 0; i < object_count; i++)
+                {
+                    sets[object_id[i]] = attr_list[i].value.s32;
+                    object_statuses[i] = entryStatus ? entryStatus(object_id[i]) : SAI_STATUS_SUCCESS;
+                }
+                return overallStatus;
+            }
+        );
+        return spy;
+    }
+
+    /* The first `count` ports read back `mode`, the rest DISABLE */
+    static FlowControlRead firstPortsRead(int32_t mode, size_t count)
+    {
+        auto seen = std::make_shared<std::set<sai_object_id_t>>();
+        return [seen, mode, count](sai_object_id_t oid, int32_t &value)
+            {
+                if (seen->size() < count || seen->count(oid))
+                {
+                    seen->insert(oid);
+                    value = mode;
+                }
+                return SAI_STATUS_SUCCESS;
+            };
+    }
+
+    static sai_cap_ut::AttrCapabilityOverride flowControlCapability(
+        sai_status_t status, bool get, bool set, int *queries = nullptr)
+    {
+        return
+            [status, get, set, queries](sai_object_type_t objectType, sai_attr_id_t attrId,
+                                        sai_attr_capability_t *cap, sai_status_t *rc) -> bool
+            {
+                if (objectType != SAI_OBJECT_TYPE_PORT || attrId != SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE)
+                {
+                    return false;
+                }
+                if (queries)
+                {
+                    (*queries)++;
+                }
+                cap->create_implemented = set;
+                cap->set_implemented = set;
+                cap->get_implemented = get;
+                *rc = status;
+                return true;
+            };
+    }
+
+    static void initPorts(swss::DBConnector *appDb,
+                          const std::map<std::string, std::string> &roles = {})
+    {
+        Table portTable = Table(appDb, APP_PORT_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+
+        for (auto &it : ports)
+        {
+            auto role = roles.find(it.first);
+            if (role != roles.end())
+            {
+                it.second.emplace_back("role", role->second);
+            }
+            portTable.set(it.first, it.second);
+        }
+
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+
+        gPortsOrch->addExistingData(&portTable);
+
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    static void assertPortsInitialized()
+    {
+        for (const auto &it : ut_helper::getInitialSaiPorts())
+        {
+            Port port;
+            ASSERT_TRUE(gPortsOrch->getPort(it.first, port));
+            ASSERT_TRUE(port.m_init) << it.first;
+        }
+    }
+
+    TEST_F(PortsOrchTest, PortInitDisablesGlobalFlowControlOnlyWhereEnabled)
+    {
+        FlowControlModes gets;
+        FlowControlModes sets;
+        auto getSpy = spyFlowControlGets(gets, firstPortsRead(SAI_PORT_FLOW_CONTROL_MODE_RX_ONLY, 2));
+        auto setSpy = spyFlowControlSets(sets);
+
+        initPorts(m_app_db.get(), { { "Ethernet30", "Rec" }, { "Ethernet31", "Inb" } });
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        ASSERT_EQ(gets.size(), ports.size() - 2);
+        ASSERT_EQ(sets.size(), 2);
+
+        for (const auto &it : ports)
+        {
+            Port port;
+            ASSERT_TRUE(gPortsOrch->getPort(it.first, port));
+            ASSERT_TRUE(port.m_init);
+            if (it.first == "Ethernet30" || it.first == "Ethernet31")
+            {
+                ASSERT_EQ(gets.count(port.m_port_id), 0) << it.first;
+                ASSERT_EQ(sets.count(port.m_port_id), 0) << it.first;
+                continue;
+            }
+            ASSERT_EQ(gets.count(port.m_port_id), 1) << it.first;
+            if (gets[port.m_port_id] == SAI_PORT_FLOW_CONTROL_MODE_DISABLE)
+            {
+                ASSERT_EQ(sets.count(port.m_port_id), 0) << it.first;
+            }
+            else
+            {
+                ASSERT_EQ(sets.count(port.m_port_id), 1) << it.first;
+                ASSERT_EQ(sets[port.m_port_id], SAI_PORT_FLOW_CONTROL_MODE_DISABLE);
+            }
+        }
+    }
+
+    TEST_F(PortsOrchTest, PortInitSkipsGlobalFlowControlWhenAlreadyDisabled)
+    {
+        FlowControlModes gets;
+        FlowControlModes sets;
+        auto getSpy = spyFlowControlGets(gets, firstPortsRead(SAI_PORT_FLOW_CONTROL_MODE_DISABLE, 0));
+        auto setSpy = spyFlowControlSets(sets);
+
+        initPorts(m_app_db.get());
+
+        ASSERT_EQ(gets.size(), ut_helper::getInitialSaiPorts().size());
+        ASSERT_TRUE(sets.empty());
+        assertPortsInitialized();
+    }
+
+    struct FlowControlCapabilityCase
+    {
+        sai_status_t status;
+        bool get;
+        bool set;
+    };
+
+    class PortsOrchFlowControlCapabilityTest :
+        public PortsOrchTest,
+        public ::testing::WithParamInterface<FlowControlCapabilityCase>
+    {
+    };
+
+    TEST_P(PortsOrchFlowControlCapabilityTest, PortInitSkipsGlobalFlowControl)
+    {
+        const auto &param = GetParam();
+        FlowControlModes gets;
+        FlowControlModes sets;
+        auto getSpy = spyFlowControlGets(gets, firstPortsRead(SAI_PORT_FLOW_CONTROL_MODE_RX_ONLY, 1));
+        auto setSpy = spyFlowControlSets(sets);
+        int queries = 0;
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            flowControlCapability(param.status, param.get, param.set, &queries));
+
+        initPorts(m_app_db.get());
+
+        /* Some platforms initialize ports one at a time: query the SAI once */
+        std::vector<Port> again;
+        for (const auto &it : gPortsOrch->m_portList)
+        {
+            if (it.second.m_type == Port::PHY)
+            {
+                again.push_back(it.second);
+            }
+        }
+        gPortsOrch->initializePortFlowControlBulk(again);
+
+        ASSERT_EQ(queries, 1);
+        ASSERT_TRUE(gets.empty());
+        ASSERT_TRUE(sets.empty());
+        assertPortsInitialized();
+    }
+
+    INSTANTIATE_TEST_SUITE_P(
+        FlowControlCapability,
+        PortsOrchFlowControlCapabilityTest,
+        ::testing::Values(
+            FlowControlCapabilityCase{ SAI_STATUS_SUCCESS, true, false },
+            FlowControlCapabilityCase{ SAI_STATUS_SUCCESS, false, true },
+            FlowControlCapabilityCase{ SAI_STATUS_NOT_IMPLEMENTED, true, true }));
+
+    TEST_F(PortsOrchTest, PortInitToleratesGlobalFlowControlFailures)
+    {
+        /* First port cannot be read, the next two read RX_ONLY, and the first
+         * of those rejects the set */
+        auto seen = std::make_shared<std::vector<sai_object_id_t>>();
+        FlowControlModes gets;
+        FlowControlModes sets;
+        auto getSpy = spyFlowControlGets(gets,
+            [seen](sai_object_id_t oid, int32_t &value)
+            {
+                auto it = std::find(seen->begin(), seen->end(), oid);
+                size_t idx = it - seen->begin();
+                if (it == seen->end())
+                {
+                    seen->push_back(oid);
+                }
+                if (idx == 0)
+                {
+                    return SAI_STATUS_NOT_SUPPORTED;
+                }
+                if (idx <= 2)
+                {
+                    value = SAI_PORT_FLOW_CONTROL_MODE_RX_ONLY;
+                }
+                return SAI_STATUS_SUCCESS;
+            });
+        auto setSpy = spyFlowControlSets(sets,
+            [seen](sai_object_id_t oid)
+            {
+                return oid == seen->at(1) ? SAI_STATUS_NOT_SUPPORTED : SAI_STATUS_SUCCESS;
+            },
+            SAI_STATUS_FAILURE);
+
+        initPorts(m_app_db.get());
+
+        ASSERT_GE(seen->size(), 3);
+        ASSERT_EQ(sets.size(), 2);
+        ASSERT_EQ(sets.count(seen->at(0)), 0);
+        ASSERT_EQ(sets.count(seen->at(1)), 1);
+        ASSERT_EQ(sets.count(seen->at(2)), 1);
+        assertPortsInitialized();
+    }
+
+
+>>>>>>> 5c7983a4 (Disable 802.3x flow control where the SAI reports it on)
     TEST_F(PortsOrchTest, PfcDlrHandlerCallingDlrInitAttribute)
     {
         _hook_sai_port_api();

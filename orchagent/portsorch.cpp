@@ -148,6 +148,17 @@ struct PortBulker
         sai_port_api->get_ports_attribute(count, oids.data(), attrCount.data(),
             attrs.data(), errorMode, statuses.data());
     }
+
+    void executeSet(sai_bulk_op_error_mode_t errorMode = SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR)
+    {
+        if (count == 0)
+        {
+            return;
+        }
+
+        sai_port_api->set_ports_attribute(count, oids.data(), attrList.data(),
+            errorMode, statuses.data());
+    }
 };
 
 // constants ----------------------------------------------------------------------------------------------------------
@@ -6796,6 +6807,8 @@ bool PortsOrch::initializePorts(std::vector<Port>& ports)
 
     initializePortMtuBulk(ports);
 
+    initializePortFlowControlBulk(ports);
+
     // Create host interfaces
     for (auto iter = ports.begin(); iter != ports.end();)
     {
@@ -6959,6 +6972,118 @@ void PortsOrch::initializePortMtuBulk(std::vector<Port>& ports)
         else
         {
             SWSS_LOG_ERROR("Failed to get mtu value from SAI for Port %" PRIx64 , port.m_port_id);
+        }
+    }
+}
+
+void PortsOrch::initializePortFlowControlBulk(const std::vector<Port>& ports)
+{
+    SWSS_LOG_ENTER();
+
+    SWSS_LOG_TIMER(__FUNCTION__);
+
+    /* SONiC has no 802.3x configuration and expects ports to ignore global
+     * pause, which is also the SAI default. Some SAIs leave RX pause enabled
+     * on some port types, so disable it wherever the SAI reports it on. */
+    std::vector<const Port*> targets;
+
+    for (const auto& port: ports)
+    {
+        if (port.m_role != Port::Role::Rec && port.m_role != Port::Role::Inb)
+        {
+            targets.push_back(&port);
+        }
+    }
+
+    if (targets.empty())
+    {
+        return;
+    }
+
+    if (!m_globalFlowControlCapQueried)
+    {
+        sai_attr_capability_t cap = {};
+        const auto status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_PORT,
+                                                           SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE, &cap);
+        m_globalFlowControlCapQueried = true;
+        m_globalFlowControlSupported =
+            status == SAI_STATUS_SUCCESS && cap.get_implemented && cap.set_implemented;
+
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_WARN("Failed to query SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE capability (rc:%d), "
+                          "leaving port flow control as is", status);
+        }
+        else if (!m_globalFlowControlSupported)
+        {
+            SWSS_LOG_NOTICE("SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE is not supported (get:%d set:%d), "
+                            "leaving port flow control as is", cap.get_implemented, cap.set_implemented);
+        }
+    }
+
+    if (!m_globalFlowControlSupported)
+    {
+        return;
+    }
+
+    const auto portCount = static_cast<uint32_t>(targets.size());
+
+    PortBulker getBulker(portCount);
+
+    for (const auto *port: targets)
+    {
+        sai_attribute_t attr;
+        attr.id = SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE;
+        getBulker.add(port->m_port_id, attr);
+    }
+
+    getBulker.executeGet();
+
+    /* Only write ports that read back enabled, so ports that are already off
+     * (or cannot report the mode) never reach syncd with a SET. */
+    std::vector<const Port*> enabled;
+
+    for (size_t idx = 0; idx < portCount; idx++)
+    {
+        const auto status = getBulker.statuses[idx];
+        const auto mode = getBulker.attrList[idx].value.s32;
+
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_INFO("Failed to get flow control mode on port %s (rc:%d)",
+                          targets[idx]->m_alias.c_str(), status);
+        }
+        else if (mode != SAI_PORT_FLOW_CONTROL_MODE_DISABLE)
+        {
+            SWSS_LOG_NOTICE("Port %s has flow control mode %d, disabling it",
+                            targets[idx]->m_alias.c_str(), mode);
+            enabled.push_back(targets[idx]);
+        }
+    }
+
+    if (enabled.empty())
+    {
+        return;
+    }
+
+    PortBulker setBulker(static_cast<uint32_t>(enabled.size()));
+
+    for (const auto *port: enabled)
+    {
+        sai_attribute_t attr;
+        attr.id = SAI_PORT_ATTR_GLOBAL_FLOW_CONTROL_MODE;
+        attr.value.s32 = SAI_PORT_FLOW_CONTROL_MODE_DISABLE;
+        setBulker.add(port->m_port_id, attr);
+    }
+
+    setBulker.executeSet();
+
+    for (size_t idx = 0; idx < enabled.size(); idx++)
+    {
+        if (setBulker.statuses[idx] != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_WARN("Failed to disable flow control on port %s (rc:%d)",
+                          enabled[idx]->m_alias.c_str(), setBulker.statuses[idx]);
         }
     }
 }

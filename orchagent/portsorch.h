@@ -422,6 +422,8 @@ private:
     swss::SelectableTimer *m_port_state_poller = nullptr;
 
     bool m_cmisModuleAsicSyncSupported = false;
+    bool m_globalFlowControlCapQueried = false;
+    bool m_globalFlowControlSupported = false;
 
     void doTask() override;
     void onWarmBootEnd() override;
@@ -449,6 +451,7 @@ private:
     void initializeSchedulerGroupsBulk(std::vector<Port>& ports);
     void initializePortHostTxReadyBulk(std::vector<Port>& ports);
     void initializePortMtuBulk(std::vector<Port>& ports);
+    void initializePortFlowControlBulk(const std::vector<Port>& ports);
 
     void initializePortBufferMaximumParameters(const Port &port);
     void initializeVoqs(Port &port);
