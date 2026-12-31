@@ -2958,6 +2958,8 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
                           ipPrefix.to_string().c_str());
             // Retain the SET for retry if the existing route is withdrawn;
             // a DEL from APP_DB will cancel the pending SET instead.
+            // Neighbors that stepped aside for a host route over a tunnel stay
+            // out: the existing route holds the address. The DEL restores them.
             return false;
         }
         if (status != SAI_STATUS_SUCCESS)
@@ -2976,6 +2978,11 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
             {
                 /* Clean up the just-created protection NHG if no route claims it. */
                 deferProtNhgCleanup(ctx.prot_nhg_key);
+                if (ipPrefix.isFullMask())
+                {
+                    /* The host route is not in the SAI: its neighbors come back until a retry programs it */
+                    m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+                }
                 return parseHandleSaiStatusFailure(handle_status);
             }
         }
@@ -3021,6 +3028,11 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
                 task_process_status handle_status = handleSaiSetStatus(SAI_API_ROUTE, status);
                 if (handle_status != task_success)
                 {
+                    if (ipPrefix.isFullMask() && object_statuses.back() != SAI_STATUS_SUCCESS)
+                    {
+                        /* The next hop set, staged last, failed too: the route keeps its previous next hops, none over a tunnel */
+                        m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+                    }
                     return parseHandleSaiStatusFailure(handle_status);
                 }
             }
@@ -3042,6 +3054,10 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
                 {
                     releaseProtNhgRef(stale_prot_key);
                 }
+                if (ipPrefix.isFullMask())
+                {
+                    m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+                }
                 return false;
             }
             SWSS_LOG_ERROR("Failed to set route %s with next hop(s) %s",
@@ -3057,6 +3073,11 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
                  * leaves an already-referenced (reused) PNHG untouched.
                  */
                 deferProtNhgCleanup(ctx.prot_nhg_key);
+                if (ipPrefix.isFullMask() && !it_route->second.nhg_key.is_overlay_nexthop())
+                {
+                    /* The route keeps its previous next hops, which are not over a tunnel */
+                    m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+                }
                 return parseHandleSaiStatusFailure(handle_status);
             }
         }
